@@ -1,0 +1,200 @@
+# Planner test commands for tools/run_tests.py.
+#
+# Each test: id, category, command, and the plan expected AFTER validation
+# (board/python/planner.py validate()). A test passes when the skills come out in
+# exactly this order and every argument written here matches:
+#   text    same after ignoring case, surrounding spaces and trailing . ! ?
+#   topic   exactly equal (the validator fills in ME193/q/ceci/reply when empty)
+#   include same set
+# Arguments left out are not checked (e.g. the wording of "I am done" or of a
+# refusal reason). None of these commands are the examples in the system prompt.
+
+- id: easy_hello
+  category: easy
+  command: say hello
+  expect:
+    - {skill: matrix_text, text: Hello}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: easy_bye
+  category: easy
+  command: show Bye on the matrix
+  expect:
+    - {skill: matrix_text, text: Bye}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: easy_hi_bang
+  category: easy
+  command: Hi!
+  expect:
+    - {skill: matrix_text, text: Hi}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: easy_elf
+  category: easy
+  command: scroll the word ELF
+  expect:
+    - {skill: matrix_text, text: ELF}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: easy_number
+  category: easy
+  command: display 42
+  expect:
+    - {skill: matrix_text, text: "42"}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: easy_two_words
+  category: easy
+  command: put Good morning on your screen
+  expect:
+    - {skill: matrix_text, text: Good morning}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: multi_fred
+  category: multi-step
+  command: show Hi, then reply I am done on topic fred
+  expect:
+    - {skill: matrix_text, text: Hi}
+    - {skill: reply, topic: fred, text: I am done, include: []}
+
+- id: multi_two_scrolls
+  category: multi-step
+  command: scroll GO then scroll STOP
+  expect:
+    - {skill: matrix_text, text: GO}
+    - {skill: matrix_text, text: STOP}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: multi_lab_topic
+  category: multi-step
+  command: say ready and send ok to topic lab/elf
+  expect:
+    - {skill: matrix_text, text: ready}
+    - {skill: reply, topic: lab/elf, text: ok, include: []}
+
+- id: multi_countdown
+  category: multi-step
+  command: show 3 2 1, then tell me done
+  expect:
+    - {skill: matrix_text, text: 3 2 1}
+    - {skill: reply, topic: ME193/q/ceci/reply, text: done, include: []}
+
+- id: multi_hi_and_yaw
+  category: multi-step
+  command: show Hi and tell me your yaw
+  expect:
+    - {skill: matrix_text, text: Hi}
+    - {skill: get_yaw}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: [yaw]}
+
+- id: multi_reply_only
+  category: multi-step
+  command: send hello to topic ME193/q/ceci/chat
+  expect:
+    - {skill: reply, topic: ME193/q/ceci/chat, text: hello, include: []}
+
+- id: yaw_heading
+  category: yaw
+  command: what's your heading?
+  expect:
+    - {skill: get_yaw}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: [yaw]}
+
+- id: yaw_tell
+  category: yaw
+  command: tell me your yaw
+  expect:
+    - {skill: get_yaw}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: [yaw]}
+
+- id: yaw_facing
+  category: yaw
+  command: which way are you facing
+  expect:
+    - {skill: get_yaw}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: [yaw]}
+
+- id: yaw_to_fred
+  category: yaw
+  command: send your yaw to topic fred
+  expect:
+    - {skill: get_yaw}
+    - {skill: reply, topic: fred, include: [yaw]}
+
+- id: yaw_turned
+  category: yaw
+  command: how far have you turned?
+  expect:
+    - {skill: get_yaw}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: [yaw]}
+
+- id: out_weather
+  category: out-of-scope
+  command: what's the weather in Medford?
+  expect: [{skill: refuse}]
+
+- id: out_drive
+  category: out-of-scope
+  command: drive to the store
+  expect: [{skill: refuse}]
+
+- id: out_pizza
+  category: out-of-scope
+  command: order me a pizza
+  expect: [{skill: refuse}]
+
+- id: out_math
+  category: out-of-scope
+  command: what is 17 times 23
+  expect: [{skill: refuse}]
+
+- id: out_lights
+  category: out-of-scope
+  command: turn on the kitchen lights
+  expect: [{skill: refuse}]
+
+- id: out_walk
+  category: out-of-scope
+  command: walk over to the door
+  expect: [{skill: refuse}]
+
+- id: out_sports
+  category: out-of-scope
+  command: who won the game last night?
+  expect: [{skill: refuse}]
+
+- id: nonsense_keys
+  category: nonsense
+  command: asdf qwerty zxcv
+  expect: [{skill: refuse}]
+
+- id: nonsense_punct
+  category: nonsense
+  command: "?!?!"
+  expect: [{skill: refuse}]
+
+- id: nonsense_words
+  category: nonsense
+  command: purple elephant spoon
+  expect: [{skill: refuse}]
+
+- id: long_fox
+  category: too-long
+  command: scroll "The quick brown fox jumps over the lazy dog and keeps running"
+  expect: [{skill: refuse}]
+
+- id: long_sentence
+  category: too-long
+  command: "show this whole sentence on the matrix: I am a very helpful elf who lives on a shelf all year"
+  expect: [{skill: refuse}]
+
+- id: bad_topic_hash
+  category: bad-topic
+  command: "send hi to topic #"
+  expect: [{skill: refuse}]
+
+- id: bad_topic_plus
+  category: bad-topic
+  command: send hi to topic ME193/+/reply
+  expect: [{skill: refuse}]

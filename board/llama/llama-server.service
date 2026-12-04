@@ -1,0 +1,20 @@
+# llama-server for the elf, as a systemd USER service on AirFour (installed by
+# install_llama_service.sh). Runs all the time, so its prompt cache stays warm.
+#
+# Listens on docker0 (172.17.0.1): the me193_elf container reaches the board
+# there, and it is not reachable from the Wi-Fi network. If docker0 isn't up
+# yet at boot the bind fails and systemd retries every 5 s.
+#   -c 1024   prompt (~260 tokens) + plan (at most 256) fits easily
+#   -np 1     one slot, so every command reuses the same cached prompt
+[Unit]
+Description=llama-server for me193_elf (port 8081 on docker0)
+After=network-online.target
+
+[Service]
+Environment=ELF_MODEL=%h/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+ExecStart=%h/llama.cpp/build/bin/llama-server -m ${ELF_MODEL} --host 172.17.0.1 --port 8081 -c 1024 -np 1 -t 4
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

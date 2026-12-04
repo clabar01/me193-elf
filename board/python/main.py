@@ -1,27 +1,49 @@
-"""me193_elf (AirFour), Stage 0: MQTT plumbing, LED matrix and yaw. No LLM yet.
+"""me193_elf (AirFour): MQTT commands -> local LLM plan -> LED matrix, yaw, replies.
 
 MQTT: test.mosquitto.org over WebSockets (port 8080, unencrypted), a unique
 client ID per run, topics under ME193/q/ceci:
     cmd     Mac -> elf   plain text commands
-    reply   elf -> Mac   "I am done" after a "hi" command
+    reply   elf -> Mac   replies from the plan's reply/refuse steps, "stopped"
+    plan    elf -> Mac   JSON for every LLM command: {"command", "raw", "plan",
+                         "timing"} (raw = model output, plan = after validation,
+                         timing = planner.ask_llm's info: prompt_ms (reading),
+                         predict_ms (writing), overhead_ms, token counts)
     status  elf -> Mac   JSON (below). Retained heartbeat every HEARTBEAT_S, and
                          the answer to "/status". The Last Will is the plain
                          string "offline" (retained), also published on a clean stop.
 
-Commands (handled one at a time, in order, on a worker thread so MQTT never waits):
-    exactly "/status"      -> publish the status JSON (not retained)
-    contains "hi", any case -> scroll "Hi" on the matrix, wait until it has
-                              scrolled off, then publish "I am done" to reply.
-                              (A plain substring test, so "this" counts too.)
-    anything else          -> logged and ignored
+Fast paths (answered at once, never sent to the LLM):
+    exactly "/status"   -> publish the status JSON (not retained)
+    "stop" (any case)   -> cancel the current plan and anything queued, clear the
+                           matrix, publish "stopped" to reply. A plan still being
+                           thought about is thrown away when the LLM answers.
+Everything else goes, one command at a time, to llama-server (ELF_LLM_URL,
+/completion with a JSON schema, temperature 0, cache_prompt) for a plan
+(planner.py), which is validated and then executed step by step:
+    matrix_text(text)   scroll text, wait until it has scrolled off
+    get_yaw()           read the yaw for later steps
+    reply(topic, text, include)  publish text (+ " <yaw> deg" for include ["yaw"])
+    refuse(reason)      publish "Sorry, <reason>" to reply
+If llama-server can't be reached the elf replies "Sorry, my brain is offline".
+
+llama-server runs on the board itself, all the time (board/llama/), not in
+this app's container. The app's container is on a Docker bridge network, so it
+reaches the board at docker0's address, 172.17.0.1 (stable, unlike the bridge
+each app start creates). At startup a warm-up thread sends one dummy command
+(retrying every WARM_RETRY_S until llama-server answers) so the system prompt
+is already in llama-server's cache when the first real command comes.
+Every command logs its time split into prompt reading and plan writing.
 
 Status JSON:
-    {"type": "heartbeat" | "status", "state": "calibrating" | "idle" | "busy" | "no_imu",
+    {"type": "heartbeat" | "status",
+     "state": "calibrating" | "idle" | "thinking" | "busy" | "no_imu",
      "uptime_s": <s since this app started>, "last_command": <text or null>,
      "yaw_deg": <-180..180, CCW positive looking down on the board, or null>,
      "yaw_total_deg": <unwrapped>, "gyro_bias_dps": ..., "cal_std_dps": ...,
      "i2c": {"wire": ["0x68", ...], "wire1": [...]} (null until the sketch's first scan),
      "imu_bus": "Wire" | "Wire1" | null, "imu_addr": "0x68" | null,
+     "llm": {"url": ..., "ok": <last call worked, null before the first>,
+             "warm": <system prompt cached>, "last_ms": ..., "last_timing": {...}},
      "client_id": ..., "ts": <board Unix time>}
 i2c lists the addresses that ACKed on each bus: Wire = header SDA/SCL pins,
 Wire1 = Qwiic connector. The sketch rescans every 5 s while the IMU is missing
@@ -35,6 +57,10 @@ first 2 s after boot (the board must be still then).
 
 Environment (for testing on the laptop only; unset on the board):
     ELF_TOPIC_PREFIX   topic prefix instead of ME193/q/ceci
+Environment (board and laptop):
+    ELF_LLM_URL        llama-server base URL (default http://172.17.0.1:8081, the
+                       board as seen from the container; http://127.0.0.1:8081
+                       when testing on the laptop)
 """
 import json
 import os
@@ -47,6 +73,8 @@ import uuid
 import paho.mqtt.client as mqtt
 from arduino.app_utils import App, Bridge, Logger
 
+import planner
+
 logger = Logger("me193_elf")
 
 BROKER = ("test.mosquitto.org", 8080)
@@ -54,6 +82,11 @@ TOPIC_PREFIX = os.environ.get("ELF_TOPIC_PREFIX", "ME193/q/ceci")
 CMD_TOPIC = f"{TOPIC_PREFIX}/cmd"
 REPLY_TOPIC = f"{TOPIC_PREFIX}/reply"
 STATUS_TOPIC = f"{TOPIC_PREFIX}/status"
+PLAN_TOPIC = f"{TOPIC_PREFIX}/plan"
+planner.DEFAULT_TOPIC = REPLY_TOPIC     # same on the board; follows ELF_TOPIC_PREFIX in tests
+LLM_URL = os.environ.get("ELF_LLM_URL", "http://172.17.0.1:8081")
+LLM_TIMEOUT_S = 120.0
+WARM_RETRY_S = 10.0
 HEARTBEAT_S = 10.0
 YAW_STALE_S = 2.0           # no imu_yaw for this long: yaw unknown
 SCROLL_STEP_S = 0.08        # must match SCROLL_STEP_MS in the sketch
@@ -63,8 +96,13 @@ START = time.monotonic()
 commands = queue.Queue()
 scroll_done = threading.Event()
 lock = threading.Lock()
+cancel_epoch = [0]          # "stop" bumps this; a plan started under an older epoch stops
 elf = {
-    "busy": False,
+    "activity": None,       # None, "thinking" or "busy"
+    "llm_ok": None,
+    "llm_ms": None,
+    "llm_timing": None,
+    "llm_warm": False,
     "last_command": None,
     "yaw": None,            # unwrapped deg
     "imu_state": None,      # 0 calibrating, 1 tracking, 2 sensor down (from the sketch)
@@ -86,12 +124,14 @@ def status_dict(kind):
     with lock:
         s = dict(elf)
     fresh = time.monotonic() - s["yaw_at"] < YAW_STALE_S
-    if not fresh or s["imu_state"] == 2:
-        state = "no_imu" if not s["busy"] else "busy"
+    if s["activity"]:
+        state = s["activity"]
+    elif not fresh or s["imu_state"] == 2:
+        state = "no_imu"
     elif s["imu_state"] == 0:
         state = "calibrating"
     else:
-        state = "busy" if s["busy"] else "idle"
+        state = "idle"
     tracking = fresh and s["imu_state"] == 1
     return {
         "type": kind,
@@ -105,6 +145,8 @@ def status_dict(kind):
         "i2c": s["i2c"],
         "imu_bus": s["imu_bus"],
         "imu_addr": s["imu_addr"],
+        "llm": {"url": LLM_URL, "ok": s["llm_ok"], "warm": s["llm_warm"],
+                "last_ms": s["llm_ms"], "last_timing": s["llm_timing"]},
         "client_id": CLIENT_ID,
         "ts": round(time.time(), 3),
     }
@@ -157,7 +199,19 @@ def on_message(client, userdata, msg):
     if msg.retain:
         logger.info(f"ignoring retained command {text[:60]!r}")
         return
-    commands.put(text)
+    try:
+        if text == "/status":                       # fast path, even while a plan runs
+            publish_status("status")
+            logger.info("answered /status")
+        elif text.rstrip(".!").strip().lower() == "stop":
+            stop()
+        else:
+            commands.put(text)
+            return
+    except Exception as e:
+        logger.error(f"fast path {text!r} failed: {e}")
+    with lock:
+        elf["last_command"] = text
 
 
 client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=CLIENT_ID, transport="websockets")
@@ -174,8 +228,29 @@ def publish_status(kind, retain=False):
 
 # ---------- commands ----------
 
-def say_hi():
-    text = "Hi"
+def cancelled(epoch):
+    return cancel_epoch[0] != epoch
+
+
+def stop():
+    cancel_epoch[0] += 1
+    dropped = 0
+    while True:
+        try:
+            commands.get_nowait()
+            dropped += 1
+        except queue.Empty:
+            break
+    scroll_done.set()                       # wake a step waiting for its scroll
+    try:
+        Bridge.call("matrix_clear")
+    except Exception as e:
+        logger.warning(f"matrix_clear failed: {e}")
+    client.publish(REPLY_TOPIC, "stopped", qos=1)
+    logger.info(f"stop: plan cancelled, {dropped} queued command(s) dropped")
+
+
+def scroll(text, epoch):
     scroll_done.clear()
     try:
         Bridge.call("scroll_text", text)
@@ -184,28 +259,84 @@ def say_hi():
         return
     # ~6 columns per letter plus the 13-column width of the matrix, and some slack.
     timeout = (13 + 6 * len(text)) * SCROLL_STEP_S + 3.0
-    if not scroll_done.wait(timeout):
+    if not scroll_done.wait(timeout) and not cancelled(epoch):
         logger.warning(f"no scroll_done from the sketch within {timeout:.1f} s")
 
 
-def handle(text):
-    if text == "/status":
-        publish_status("status")
-        logger.info("answered /status")
-    elif "hi" in text.lower():
-        with lock:
-            elf["busy"] = True
+def current_yaw():
+    s = status_dict("yaw")
+    return s["yaw_deg"]
+
+
+def run_plan(plan, epoch):
+    """Execute a validated plan step by step; stops early on "stop"."""
+    got_yaw = None
+    for step in plan["steps"]:
+        if cancelled(epoch):
+            logger.info("plan stopped")
+            return
+        skill = step["skill"]
+        if skill == "matrix_text":
+            scroll(step["text"], epoch)
+        elif skill == "get_yaw":
+            got_yaw = current_yaw()
+        elif skill == "reply":
+            text = step["text"]
+            if "yaw" in step["include"]:
+                yaw = got_yaw if got_yaw is not None else current_yaw()
+                text = f"{text} {yaw} deg" if yaw is not None else f"{text} unknown (no IMU)"
+            client.publish(step["topic"], text.strip(), qos=1)
+        elif skill == "refuse":
+            client.publish(REPLY_TOPIC, f"Sorry, {step['reason']}", qos=1)
+
+
+def timing_line(info):
+    """One log line with the time split, e.g. for the writeup."""
+    return (f"read {info['prompt_tokens']} tok in {info['prompt_ms']} ms "
+            f"({info['cached_tokens']} cached), wrote {info['predicted_tokens']} tok "
+            f"in {info['predict_ms']} ms, other {info['overhead_ms']} ms, "
+            f"total {info['latency_ms']} ms")
+
+
+def warm_up():
+    """Get the system prompt into llama-server's cache before the first command."""
+    while True:
         try:
-            say_hi()
-        finally:
-            with lock:
-                elf["busy"] = False
-        client.publish(REPLY_TOPIC, "I am done", qos=1)
-        logger.info(f"{text[:60]!r}: scrolled Hi, replied 'I am done'")
-    else:
-        logger.info(f"{text[:60]!r}: no rule for this yet, ignored")
+            info = planner.warm(LLM_URL, timeout=600)
+        except planner.LLMError as e:
+            logger.info(f"llama-server not ready ({e}); retrying in {WARM_RETRY_S:.0f} s")
+            time.sleep(WARM_RETRY_S)
+            continue
+        with lock:
+            elf.update(llm_ok=True, llm_warm=True)
+        logger.info(f"LLM warm: {timing_line(info)}")
+        return
+
+
+def handle(text):
+    epoch = cancel_epoch[0]
     with lock:
-        elf["last_command"] = text
+        elf["activity"] = "thinking"
+    try:
+        raw, info = planner.ask_llm(text, LLM_URL, timeout=LLM_TIMEOUT_S)
+        ok = True
+    except planner.LLMError as e:
+        logger.error(f"LLM unreachable: {e}")
+        raw, info, ok = "", None, False
+    with lock:
+        elf.update(llm_ok=ok, llm_ms=info and info["latency_ms"], llm_timing=info)
+    plan = planner.validate(raw) if ok else planner.refusal("my brain is offline")
+    client.publish(PLAN_TOPIC, json.dumps({"command": text, "raw": raw, "plan": plan,
+                                           "timing": info}), qos=1)
+    logger.info(f"{text[:60]!r} -> {raw if ok else 'LLM offline'}")
+    if info:
+        logger.info(f"  timing: {timing_line(info)}")
+    if cancelled(epoch):
+        logger.info("plan dropped: stop arrived while thinking")
+        return
+    with lock:
+        elf["activity"] = "busy"
+    run_plan(plan, epoch)
 
 
 def worker():
@@ -215,6 +346,10 @@ def worker():
             handle(text)
         except Exception as e:      # one bad command must not stop the elf
             logger.error(f"command {text[:60]!r} failed: {e}")
+        finally:
+            with lock:
+                elf["activity"] = None
+                elf["last_command"] = text
 
 
 def heartbeat_loop():
@@ -231,9 +366,10 @@ Bridge.provide("scroll_done", on_scroll_done)
 Bridge.provide("i2c_scan", i2c_scan)
 Bridge.provide("elf_status", elf_status)
 threading.Thread(target=worker, daemon=True).start()
+threading.Thread(target=warm_up, daemon=True).start()
 client.connect_async(*BROKER, keepalive=30)
 client.loop_start()
-logger.info(f"me193_elf started; commands on {CMD_TOPIC}")
+logger.info(f"me193_elf started; commands on {CMD_TOPIC}, LLM at {LLM_URL}")
 
 try:
     App.run(user_loop=heartbeat_loop)

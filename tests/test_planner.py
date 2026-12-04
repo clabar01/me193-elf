@@ -1,0 +1,100 @@
+"""Offline tests of the plan validator and the test-suite matcher (no LLM needed).
+
+    python tests/test_planner.py
+"""
+import json
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "board" / "python"))
+sys.path.insert(0, str(REPO / "tools"))
+import planner  # noqa: E402
+from run_tests import compare  # noqa: E402
+
+V = planner.validate
+
+
+def skills(plan):
+    return [s["skill"] for s in plan["steps"]]
+
+
+def test_good_plan_passes_and_fills_default_topic():
+    p = V({"steps": [{"skill": "matrix_text", "text": "Hi"},
+                     {"skill": "reply", "topic": "", "text": "I am done", "include": []}]})
+    assert skills(p) == ["matrix_text", "reply"]
+    assert p["steps"][1]["topic"] == planner.DEFAULT_TOPIC
+
+
+def test_compact_list_gets_defaults():
+    p = V('[{"skill":"matrix_text","text":"Hi"},{"skill":"reply"}]')
+    assert p == {"steps": [{"skill": "matrix_text", "text": "Hi"},
+                           {"skill": "reply", "topic": planner.DEFAULT_TOPIC,
+                            "text": planner.DEFAULT_TEXT, "include": []}]}
+    p = V('[{"skill":"get_yaw"},{"skill":"reply","include":["yaw"]}]')
+    assert p["steps"][1]["text"] == planner.DEFAULT_YAW_TEXT
+    p = V('[{"skill":"reply","topic":"fred","text":"done"}]')
+    assert p["steps"][0] == {"skill": "reply", "topic": "fred", "text": "done", "include": []}
+
+
+def test_schema_only_requires_what_has_no_default():
+    reply, refuse = planner.PLAN_SCHEMA["items"]["anyOf"][2], planner.PLAN_SCHEMA["items"]["anyOf"][3]
+    assert reply["required"] == ["skill"]
+    assert refuse["required"] == ["skill", "reason"]
+
+
+def test_text_limit_is_40():
+    assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 40}]})) == ["matrix_text"]
+    assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 41}]})) == ["refuse"]
+    reply = {"skill": "reply", "topic": "", "text": "y" * 41, "include": []}
+    assert skills(V({"steps": [reply]})) == ["refuse"]
+
+
+def test_topics():
+    for good in ("fred", "lab/elf", "ME193/q/ceci/chat", "a_b-c"):
+        assert skills(V({"steps": [{"skill": "reply", "topic": good, "text": "ok", "include": []}]})) == ["reply"]
+    for bad in ("#", "ME193/+/reply", "a b", "$SYS/x", "café"):
+        assert skills(V({"steps": [{"skill": "reply", "topic": bad, "text": "ok", "include": []}]})) == ["refuse"], bad
+
+
+def test_unknown_skill_and_bad_args_refuse():
+    assert skills(V({"steps": [{"skill": "drive", "to": "Boston"}]})) == ["refuse"]
+    assert skills(V({"steps": [{"skill": "get_yaw", "now": True}]})) == ["refuse"]
+    assert skills(V({"steps": [{"skill": "matrix_text"}]})) == ["refuse"]
+    assert skills(V({"steps": [{"skill": "reply", "topic": "", "text": "x", "include": ["pi"]}]})) == ["refuse"]
+
+
+def test_garbage_and_empty_refuse():
+    for raw in ("", "not json", "[]", '{"steps": []}', json.dumps({"steps": [{}] * 3})):
+        assert skills(V(raw)) == ["refuse"], raw
+    assert skills(V({"steps": [{"skill": "get_yaw"}] * (planner.MAX_STEPS + 1)})) == ["refuse"]
+
+
+def test_refuse_mixed_with_actions_is_only_a_refusal():
+    p = V({"steps": [{"skill": "matrix_text", "text": "Hi"}, {"skill": "refuse", "reason": "no"}]})
+    assert p == {"steps": [{"skill": "refuse", "reason": "no"}]}
+
+
+def test_compare():
+    exp = [{"skill": "matrix_text", "text": "Hello"}, {"skill": "reply", "topic": "ME193/q/ceci/reply", "include": []}]
+    got = V({"steps": [{"skill": "matrix_text", "text": "hello!"},
+                       {"skill": "reply", "topic": "", "text": "Done", "include": []}]})
+    assert compare(exp, got) is None
+    got["steps"][0]["text"] = "Hello there"
+    assert compare(exp, got)
+    assert compare([{"skill": "refuse"}], V("nonsense")) is None
+
+
+def test_schema_is_json():
+    json.dumps(planner.PLAN_SCHEMA)
+    assert len(planner.SYSTEM_PROMPT) < 1100       # ~240 tokens; the board reads ~16 tok/s
+    assert planner.PLACEHOLDER not in planner.SYSTEM_PROMPT
+
+
+if __name__ == "__main__":
+    n = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            n += 1
+    print(f"{n} tests passed")

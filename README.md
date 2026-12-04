@@ -16,6 +16,8 @@ ME193 final project: an AI elf running on an Arduino Uno Q. It listens for MQTT 
 
 ## Stage 0: plumbing (no LLM yet)
 
+(Block 3 below replaced the "hi" rule with the LLM planner.)
+
 Board app `me193_elf` in `board/` (App Lab layout: `app.yaml`, `python/`, `sketch/`).
 
 - **MQTT:** `test.mosquitto.org`, WebSockets on port 8080, a unique client ID per run.
@@ -51,3 +53,63 @@ python tools/send.py --listen               # just watch reply + status
 ```
 
 This is a public broker: anyone can read these topics or send the elf a command.
+
+## Block 3: the LLM brain
+
+Every command except the fast paths goes to a local `llama-server`, which can only
+answer with a plan of skills. `board/python/planner.py` holds the prompt, the JSON
+schema and the validator; the board app and the Mac test runner both import it.
+
+- **Skills:**
+  - `matrix_text(text)` scrolls text on the matrix.
+  - `get_yaw()` reads the yaw.
+  - `reply(topic, text, include)` publishes; `include: ["yaw"]` appends the yaw.
+  - `refuse(reason)` publishes "Sorry, <reason>".
+- **Compact output:** the model writes `[{"skill":"matrix_text","text":"Hi"},{"skill":"reply"}]`
+  (16 tokens) and the validator fills in the defaults: topic `ME193/q/ceci/reply`, text
+  `I am done` (`My yaw is` with yaw), include `[]`. The full form would be 37-39 tokens,
+  about 2 s more per command on the board.
+- **Validator:** text at most 40 characters; topics only letters, numbers, `/ _ -`;
+  unknown skills or bad arguments, or a refusal mixed with other steps, become one refusal.
+- **Fast paths (no LLM):** exactly `/status`; `stop` cancels the running plan, drops
+  queued commands and clears the matrix.
+- **Topic `plan`:** every LLM command publishes `{"command", "raw", "plan", "timing"}`.
+  `timing` splits the time into `prompt_ms` (reading the prompt), `predict_ms`
+  (writing the plan) and `overhead_ms`, with token counts. The app log has the same split.
+
+### Speed on the board
+
+AirFour reads 16 tok/s and writes 10.4 tok/s with Qwen 0.5B (Llama 1B: 6.9 and 3.9), so:
+
+- **Static prompt:** the system prompt is 254 tokens with Qwen's template and 276 with
+  Llama's. It never changes and the command comes last, so `cache_prompt` means each
+  command reads only its own ~15 tokens. No live state goes in the prompt; `get_yaw`
+  reads the yaw when the plan runs.
+- **Template asked once:** the chat template is fetched from the server once and reused,
+  so the prefix stays byte-identical. Llama 3.2's template contains today's date.
+- **Always running, warmed at start:** `llama-server` runs all the time as a user service
+  (`board/llama/`). At startup the app sends one dummy command, retrying every 10 s, so
+  the first real command doesn't pay for the whole prompt (about 16 s with Qwen).
+
+Install `llama-server` on the board once `~/llama.cpp` has finished building:
+
+```bash
+board/llama/install_llama_service.sh          # Qwen 0.5B; "llama" for Llama 1B
+```
+
+It listens on `172.17.0.1:8081` (docker0). The app container reaches the board at that
+address, and it can't be reached from Wi-Fi. Set `ELF_LLM_URL` to override.
+
+### Tests
+
+```bash
+python tests/test_planner.py                  # validator, offline
+llama-server -m models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 8081 -np 1 &
+python tools/run_tests.py --label qwen2.5-0.5b --board-rates 16,10.4
+python tools/run_tests.py --label llama3.2-1b  --board-rates 6.9,3.9   # after restarting with Llama
+```
+
+`tests/commands.yaml` has 31 commands with the plans they should produce (easy,
+multi-step, yaw, out-of-scope, nonsense, too long, bad topic). `run_tests.py` writes
+`results/<label>.csv` with pass/fail, why, the read/write time split and token counts,
+plus a board-time estimate when you give `--board-rates`.

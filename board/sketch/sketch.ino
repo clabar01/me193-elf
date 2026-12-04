@@ -22,6 +22,7 @@
 //   Bridge.notify("elf_status", text)   log lines (also '#' lines on Monitor)
 //   Bridge.provide("scroll_text", text) scroll text once across the matrix
 //   Bridge.notify("scroll_done", n_cols) when that text has left the matrix
+//   Bridge.provide("matrix_clear")      stop any scroll and blank the matrix ("stop")
 //
 // Libraries: Arduino_RouterBridge, Adafruit MPU6050 (+ Adafruit Unified Sensor
 // and Adafruit BusIO). Arduino_LED_Matrix comes with the board package.
@@ -121,6 +122,7 @@ uint32_t lastScrollMs = 0;
 const int MAX_TEXT = 100;
 char pendingText[MAX_TEXT + 1];
 volatile bool textPending = false;
+volatile bool clearPending = false;
 
 // Glyph columns with the empty ones at the sides trimmed (narrow letters like
 // 'i' stay narrow); a space keeps 3 columns.
@@ -168,7 +170,19 @@ void scroll_text(String text) {
   textPending = true;
 }
 
+void matrix_clear() {
+  clearPending = true;
+}
+
 void updateScroll() {
+  if (clearPending) {
+    clearPending = false;
+    textPending = false;
+    scrollPos = -1;
+    memset(frame, 0, sizeof(frame));
+    show();
+    return;
+  }
   if (textPending) {
     startScroll(pendingText);
     textPending = false;
@@ -378,6 +392,7 @@ void setup() {
   memset(frame, 0, sizeof(frame));
   show();
   Bridge.provide("scroll_text", scroll_text);
+  Bridge.provide("matrix_clear", matrix_clear);
 
   sensorOk = initSensor();
   lastReinitMs = millis();
