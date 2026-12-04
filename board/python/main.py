@@ -325,7 +325,7 @@ def handle(text):
         raw, info, ok = "", None, False
     with lock:
         elf.update(llm_ok=ok, llm_ms=info and info["latency_ms"], llm_timing=info)
-    plan = planner.validate(raw) if ok else planner.refusal("my brain is offline")
+    plan = planner.validate(raw, text) if ok else planner.refusal("my brain is offline")
     client.publish(PLAN_TOPIC, json.dumps({"command": text, "raw": raw, "plan": plan,
                                            "timing": info}), qos=1)
     logger.info(f"{text[:60]!r} -> {raw if ok else 'LLM offline'}")

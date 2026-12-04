@@ -1,18 +1,18 @@
 """The elf's LLM brain: turn a command into a plan of skills, and check the plan.
 
 Used by main.py on the board and by tools/run_tests.py on the Mac, so both
-always use the same prompt, schema and validator. Standard library only.
+always use the same prompt, grammar and validator. Standard library only.
 
-A plan is the ONLY thing the model can output (a JSON schema, which
-llama-server turns into a grammar, constrains every token). The model writes it
-compactly, leaving out anything that has a default, because every generated
-token costs ~0.1 s on the board (Qwen 0.5B writes ~10 tok/s, Llama 1B ~4):
-    [{"skill":"matrix_text","text":"Hi"},{"skill":"reply"}]                16 tokens
+A plan is the ONLY thing the model can output: PLAN_GRAMMAR (GBNF) constrains
+every token to a compact JSON list of steps with no whitespace, because every
+generated token costs ~0.1 s on the board (Qwen 0.5B writes ~10 tok/s, Llama
+1B ~4). The model leaves out everything that has a default:
+    [{"skill":"matrix_text","text":"Hi"}]                       11 tokens
 validate() expands that to the full plan that main.py executes:
     {"steps": [{"skill": "matrix_text", "text": "Hi"},
                {"skill": "reply", "topic": "ME193/q/ceci/reply", "text": "I am done", "include": []}]}
-(Writing the full form would be 37-39 tokens. Short key names like "t" would
-save only 1 more token, since "text" is already one token.)
+(The full form would be 37-39 tokens. Short key names like "t" would save only
+1 more token, since "text" is already one token.)
 
 Reading the prompt is the slow part on the board (Qwen ~16 tok/s, Llama ~7), so
 the prompt is completely static: the system prompt and chat template are the
@@ -23,17 +23,26 @@ cache_prompt only reads the ~15 new tokens of each command. Nothing live
 Skills:
     matrix_text(text)            scroll text on the LED matrix
     get_yaw()                    read the current yaw
-    reply(topic, text, include)  publish text to topic; include lists values to
-                                 append, e.g. ["yaw"] -> "My yaw is 12.3 deg".
-                                 All three are optional for the model: topic
-                                 defaults to DEFAULT_TOPIC, include to [], text
-                                 to "I am done" ("My yaw is" with include yaw)
+    reply(topic, text, include)  publish text to topic; include ["yaw"] appends
+                                 the yaw ("My yaw is 12.3 deg"). All optional:
+                                 topic defaults to DEFAULT_TOPIC, include to [],
+                                 text to "I am done" ("My yaw is" with yaw)
     refuse(reason)               anything the elf can't or shouldn't do
+A plan without a reply gets the default one at the end ("I am done", or the
+yaw if the plan read it), so the model never has to write it.
 
-validate() runs before anything is executed: text at most MAX_TEXT chars,
-topics only letters, digits, / _ - (no MQTT wildcards), known skills with the
-right arguments only. Anything wrong turns the whole plan into one refusal, and
-so does a plan that mixes refuse with other steps (never half-do a command).
+validate() runs before anything is executed. Anything wrong turns the whole
+plan into one refusal (never half-do a command):
+    - known skills with the right arguments only, at most MAX_STEPS steps
+    - text at most MAX_TEXT characters
+    - topics only letters, digits, / _ - (no MQTT wildcards)
+    - refuse mixed with other steps
+and, given the command:
+    - text must be words from the command, so the elf never shows or sends
+      something it made up (the default texts are fine)
+    - a reply goes to another topic only if the command says "topic <name>";
+      a topic the model invented is replaced by DEFAULT_TOPIC
+    - every topic the command names must be valid and must get a reply
 """
 import json
 import re
@@ -53,43 +62,43 @@ TOPIC_RE = re.compile(r"^[A-Za-z0-9/_-]{1,100}$")
 
 SYSTEM_PROMPT = """You plan actions for a small desk elf. Output only a JSON list of steps.
 Skills:
-matrix_text(text): scroll short text on the elf's LED matrix.
-get_yaw(): read the elf's heading in degrees.
-reply(topic,text,include): send a message. All optional: topic defaults to my reply topic, text to "I am done". include ["yaw"] appends the yaw.
-refuse(reason): for anything else, like weather, news, driving, moving, buying, math.
-Copy text exactly as asked. End with a reply unless you refuse. Leave out reply arguments you don't need.
-Examples:
-say hi -> [{"skill":"matrix_text","text":"Hi"},{"skill":"reply"}]
-show OK, then send done to topic fred -> [{"skill":"matrix_text","text":"OK"},{"skill":"reply","topic":"fred","text":"done"}]
-what is your yaw? -> [{"skill":"get_yaw"},{"skill":"reply","include":["yaw"]}]
-will it rain today? -> [{"skill":"refuse","reason":"I can't check the weather"}]
-drive me to Boston -> [{"skill":"refuse","reason":"I can't drive"}]"""
+matrix_text(text): show text on the LED matrix. Only when asked to say, show, write, display or scroll something.
+get_yaw(): read the elf's heading (yaw).
+reply(topic,text,include): send a message. Give topic only if the user names one, text only if the user gives it. include ["yaw"] adds the yaw.
+refuse(reason): everything else, like weather, news, questions, driving, walking, buying, devices, math, nonsense.
+Do every part of the command, in order. The text is the user's words without the command verb. The elf says "I am done" by itself at the end."""
 
+# Few-shot examples, sent as earlier chat turns (small models copy that format
+# far better than examples inside the system prompt). None of them is a test
+# command in tests/commands.yaml.
+EXAMPLES = [
+    ("say hi", '[{"skill":"matrix_text","text":"Hi"}]'),
+    ("display 7", '[{"skill":"matrix_text","text":"7"}]'),
+    ("write OK, then send done to topic bob",
+     '[{"skill":"matrix_text","text":"OK"},{"skill":"reply","topic":"bob","text":"done"}]'),
+    ("show A then show B", '[{"skill":"matrix_text","text":"A"},{"skill":"matrix_text","text":"B"}]'),
+    ("what is your yaw?", '[{"skill":"get_yaw"},{"skill":"reply","include":["yaw"]}]'),
+    ("post your heading on topic x/y", '[{"skill":"get_yaw"},{"skill":"reply","topic":"x/y","include":["yaw"]}]'),
+    ("will it rain today?", '[{"skill":"refuse","reason":"I can\'t check the weather"}]'),
+    ("drive me to Boston", '[{"skill":"refuse","reason":"I can\'t drive"}]'),
+    ("turn on the fan", '[{"skill":"refuse","reason":"I can\'t control devices"}]'),
+    ("blorp zib", '[{"skill":"refuse","reason":"I don\'t understand"}]'),
+]
 
-def _str(max_len):
-    return {"type": "string", "maxLength": max_len}
-
-
-def _step(skill, optional=(), **props):
-    return {"type": "object",
-            "properties": {"skill": {"const": skill}, **props},
-            "required": ["skill", *(k for k in props if k not in optional)],
-            "additionalProperties": False}
-
-
-# What the model may write: a JSON list of steps (see the module docstring).
-PLAN_SCHEMA = {
-    "type": "array", "minItems": 1, "maxItems": MAX_STEPS,
-    "items": {"anyOf": [
-        _step("matrix_text", text=_str(MAX_GEN_TEXT)),
-        _step("get_yaw"),
-        _step("reply", optional=("topic", "text", "include"),
-              topic=_str(100), text=_str(MAX_GEN_TEXT),
-              include={"type": "array", "maxItems": len(INCLUDES),
-                       "items": {"enum": list(INCLUDES)}}),
-        _step("refuse", reason=_str(MAX_REASON)),
-    ]},
-}
+# The model's output, as a llama.cpp grammar: a JSON list of 1..MAX_STEPS steps,
+# no whitespace anywhere, keys in a fixed order, optional reply fields.
+PLAN_GRAMMAR = r"""
+root    ::= "[" step ("," step){0,%(more)d} "]"
+step    ::= show | yaw | reply | refuse
+show    ::= "{\"skill\":\"matrix_text\",\"text\":" text "}"
+yaw     ::= "{\"skill\":\"get_yaw\"}"
+reply   ::= "{\"skill\":\"reply\"" ("," "\"topic\":" topic)? ("," "\"text\":" text)? ("," "\"include\":[\"yaw\"]")? "}"
+refuse  ::= "{\"skill\":\"refuse\",\"reason\":" reason "}"
+text    ::= "\"" char{1,%(gen)d} "\""
+topic   ::= "\"" char{1,100} "\""
+reason  ::= "\"" char{1,%(reason)d} "\""
+char    ::= [^"\\\x7F\x00-\x1F] | "\\" ["\\/bfnrt]
+""" % {"more": MAX_STEPS - 1, "gen": MAX_GEN_TEXT, "reason": MAX_REASON}
 
 PLACEHOLDER = "@@COMMAND@@"
 
@@ -120,8 +129,10 @@ def _template(server, timeout):
     does), and each command saves an HTTP round trip.
     """
     if server not in _templates:
-        messages = [{"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": PLACEHOLDER}]
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        for cmd, plan in EXAMPLES:
+            messages += [{"role": "user", "content": cmd}, {"role": "assistant", "content": plan}]
+        messages.append({"role": "user", "content": PLACEHOLDER})
         prompt = _post(f"{server}/apply-template", {"messages": messages}, timeout)["prompt"]
         before, sep, after = prompt.partition(PLACEHOLDER)
         if not sep or PLACEHOLDER in after:
@@ -149,7 +160,7 @@ def ask_llm(command, server="http://127.0.0.1:8081", timeout=120.0):
     command = command.replace("<|", "< |")
     out = _post(f"{server}/completion", {
         "prompt": before + command + after,
-        "json_schema": PLAN_SCHEMA,
+        "grammar": PLAN_GRAMMAR,
         "temperature": 0,
         "cache_prompt": True,
         "n_predict": 256,
@@ -180,6 +191,22 @@ def warm(server="http://127.0.0.1:8081", timeout=300.0):
 
 def refusal(reason):
     return {"steps": [{"skill": "refuse", "reason": str(reason)[:MAX_GEN_TEXT]}]}
+
+
+def _words(s):
+    """Lowercase words, for "is this text from the command?"."""
+    return re.findall(r"[^\W_]+|[^\w\s]", str(s).casefold())
+
+
+def _from_command(text, command):
+    w, c = _words(text), _words(command)
+    return not w or any(c[i:i + len(w)] == w for i in range(len(c) - len(w) + 1))
+
+
+def named_topics(command):
+    """Topics the command names: the word after "topic", minus quotes and end punctuation."""
+    return [t.strip("\"'").rstrip(".,!?;:").strip("\"'")
+            for t in re.findall(r"\btopic\s+(\S+)", command, re.I)]
 
 
 def _check_step(step):
@@ -217,12 +244,14 @@ def _check_step(step):
     return None
 
 
-def validate(raw):
+def validate(raw, command=None):
     """Model output (text or parsed) -> a plan that is safe to execute.
 
     Takes the model's compact list of steps (or {"steps": [...]}). The returned
-    plan is {"steps": [...]} with either all real skills, or exactly one refuse
-    step. Every reply has topic, text and include filled in.
+    plan is {"steps": [...]} with either all real skills ending in a reply, or
+    exactly one refuse step. Every reply has topic, text and include filled in.
+    With the command, also checks that text comes from it and that a topic
+    other than the default was named in it (see the module docstring).
     """
     try:
         plan = json.loads(raw) if isinstance(raw, str) else raw
@@ -240,13 +269,34 @@ def validate(raw):
     refuses = [s for s in steps if s["skill"] == "refuse"]
     if refuses:
         return {"steps": [refuses[0]]}
+    named = named_topics(command) if command is not None else []
+    for t in named:
+        if not TOPIC_RE.match(t):
+            return refusal("topic may only use letters, numbers, / _ -")
     clean = []
     for s in steps:
         s = dict(s)
         if s["skill"] == "reply":
             s["topic"] = s.get("topic") or DEFAULT_TOPIC
+            if command is not None and s["topic"] != DEFAULT_TOPIC and s["topic"] not in named:
+                s["topic"] = DEFAULT_TOPIC          # the model made it up
             s["include"] = list(dict.fromkeys(s.get("include", [])))
             if not str(s.get("text", "")).strip():
                 s["text"] = DEFAULT_YAW_TEXT if "yaw" in s["include"] else DEFAULT_TEXT
+        if command is not None and s.get("text") not in (None, DEFAULT_TEXT, DEFAULT_YAW_TEXT) \
+                and not _from_command(s["text"], command):
+            return refusal("I can only use words you give me")
         clean.append(s)
+    if clean[-1]["skill"] != "reply":
+        if any(s["skill"] == "reply" for s in clean):
+            pass                                    # it already replied; don't add a second one
+        elif any(s["skill"] == "get_yaw" for s in clean):
+            clean.append({"skill": "reply", "topic": DEFAULT_TOPIC, "text": DEFAULT_YAW_TEXT, "include": ["yaw"]})
+        else:
+            clean.append({"skill": "reply", "topic": DEFAULT_TOPIC, "text": DEFAULT_TEXT, "include": []})
+    for t in named:
+        if not any(s["skill"] == "reply" and s["topic"] == t for s in clean):
+            return refusal(f"I didn't get the reply to topic {t} right")
+    if len(clean) > MAX_STEPS + 1:
+        return refusal("that needs too many steps")
     return {"steps": clean}

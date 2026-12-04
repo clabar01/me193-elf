@@ -37,14 +37,33 @@ def test_compact_list_gets_defaults():
     assert p["steps"][0] == {"skill": "reply", "topic": "fred", "text": "done", "include": []}
 
 
-def test_schema_only_requires_what_has_no_default():
-    reply, refuse = planner.PLAN_SCHEMA["items"]["anyOf"][2], planner.PLAN_SCHEMA["items"]["anyOf"][3]
-    assert reply["required"] == ["skill"]
-    assert refuse["required"] == ["skill", "reason"]
+def test_missing_reply_is_added():
+    assert V('[{"skill":"matrix_text","text":"Hi"}]')["steps"][-1] == {
+        "skill": "reply", "topic": planner.DEFAULT_TOPIC, "text": planner.DEFAULT_TEXT, "include": []}
+    assert V('[{"skill":"get_yaw"}]')["steps"][-1]["include"] == ["yaw"]
+    # a plan that already replied (then scrolled) gets no second reply
+    p = V('[{"skill":"reply","text":"x"},{"skill":"matrix_text","text":"Hi"}]')
+    assert skills(p) == ["reply", "matrix_text"]
+
+
+def test_command_checks():
+    fred = "write Hi on the LED matrix and then send me 'I am done' on topic fred."
+    assert planner.named_topics(fred) == ["fred"]
+    good = '[{"skill":"matrix_text","text":"Hi"},{"skill":"reply","topic":"fred","text":"I am done"}]'
+    assert V(good, fred)["steps"][1]["topic"] == "fred"
+    # an invented topic goes back to the default
+    p = V('[{"skill":"matrix_text","text":"Hello"},{"skill":"reply","topic":"hello"}]', "say hello")
+    assert p["steps"][1]["topic"] == planner.DEFAULT_TOPIC
+    # a named topic that is invalid, or that the plan doesn't reply to, is refused
+    assert skills(V('[{"skill":"matrix_text","text":"hi"}]', "send hi to topic #")) == ["refuse"]
+    assert skills(V('[{"skill":"matrix_text","text":"Hi"}]', fred)) == ["refuse"]
+    # text the user didn't give is refused; the default texts are fine
+    assert skills(V('[{"skill":"matrix_text","text":"It is sunny"}]', "weather?")) == ["refuse"]
+    assert skills(V('[{"skill":"matrix_text","text":"Hi"}]', "Hi!")) == ["matrix_text", "reply"]
 
 
 def test_text_limit_is_40():
-    assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 40}]})) == ["matrix_text"]
+    assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 40}]})) == ["matrix_text", "reply"]
     assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 41}]})) == ["refuse"]
     reply = {"skill": "reply", "topic": "", "text": "y" * 41, "include": []}
     assert skills(V({"steps": [reply]})) == ["refuse"]
@@ -85,10 +104,12 @@ def test_compare():
     assert compare([{"skill": "refuse"}], V("nonsense")) is None
 
 
-def test_schema_is_json():
-    json.dumps(planner.PLAN_SCHEMA)
-    assert len(planner.SYSTEM_PROMPT) < 1100       # ~240 tokens; the board reads ~16 tok/s
-    assert planner.PLACEHOLDER not in planner.SYSTEM_PROMPT
+def test_prompt_and_grammar():
+    assert planner.PLAN_GRAMMAR.lstrip().startswith("root")
+    for cmd, plan in planner.EXAMPLES:          # every example is a plan the validator accepts
+        assert skills(V(plan, cmd))[0] == json.loads(plan)[0]["skill"], cmd
+    text = planner.SYSTEM_PROMPT + "".join(c + p for c, p in planner.EXAMPLES)
+    assert planner.PLACEHOLDER not in text
 
 
 if __name__ == "__main__":

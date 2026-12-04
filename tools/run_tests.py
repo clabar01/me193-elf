@@ -94,11 +94,14 @@ def main():
         except planner.LLMError as e:
             raw, info = "", {}
             print(f"{t['id']}: LLM error {e}", file=sys.stderr)
-        plan = planner.validate(raw)
+        plan = planner.validate(raw, t["command"])
         why = compare(t["expect"], plan)
+        # Would it pass without the checks that use the command (words from the
+        # command, named topics)? Tells model skill apart from validator help.
+        alone = compare(t["expect"], planner.validate(raw)) is None
         rows.append({
             "label": args.label, "id": t["id"], "category": t["category"], "command": t["command"],
-            "pass": why is None, "why": why or "",
+            "pass": why is None, "why": why or "", "pass_without_command_checks": alone,
             "latency_ms": info.get("latency_ms"), "prompt_ms": info.get("prompt_ms"),
             "predict_ms": info.get("predict_ms"), "overhead_ms": info.get("overhead_ms"),
             "prompt_tokens": info.get("prompt_tokens"), "cached_tokens": info.get("cached_tokens"),
@@ -117,7 +120,8 @@ def main():
     by_cat = defaultdict(list)
     for r in rows:
         by_cat[r["category"]].append(r)
-    print(f"\n{args.label}: {sum(r['pass'] for r in rows)}/{len(rows)} passed  -> {out}")
+    print(f"\n{args.label}: {sum(r['pass'] for r in rows)}/{len(rows)} passed "
+          f"({sum(r['pass_without_command_checks'] for r in rows)} without the command checks)  -> {out}")
     for cat, rs in by_cat.items():
         print(f"  {cat:<13} {sum(r['pass'] for r in rs)}/{len(rs)}")
     med = lambda k: statistics.median([r[k] for r in rows if r[k] is not None] or [0])

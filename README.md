@@ -57,20 +57,26 @@ This is a public broker: anyone can read these topics or send the elf a command.
 ## Block 3: the LLM brain
 
 Every command except the fast paths goes to a local `llama-server`, which can only
-answer with a plan of skills. `board/python/planner.py` holds the prompt, the JSON
-schema and the validator; the board app and the Mac test runner both import it.
+answer with a plan of skills. `board/python/planner.py` holds the prompt, the grammar
+(GBNF, no whitespace allowed) and the validator; the board app and the Mac test runner
+both import it.
 
 - **Skills:**
   - `matrix_text(text)` scrolls text on the matrix.
   - `get_yaw()` reads the yaw.
   - `reply(topic, text, include)` publishes; `include: ["yaw"]` appends the yaw.
   - `refuse(reason)` publishes "Sorry, <reason>".
-- **Compact output:** the model writes `[{"skill":"matrix_text","text":"Hi"},{"skill":"reply"}]`
-  (16 tokens) and the validator fills in the defaults: topic `ME193/q/ceci/reply`, text
-  `I am done` (`My yaw is` with yaw), include `[]`. The full form would be 37-39 tokens,
-  about 2 s more per command on the board.
+- **Compact output:** the model writes `[{"skill":"matrix_text","text":"Hi"}]` and the
+  validator fills in the rest: a closing reply if there is none, topic `ME193/q/ceci/reply`,
+  text `I am done` (`My yaw is` with yaw), include `[]`. The full form would be 37-39
+  tokens, about 2 s more per command on the board.
 - **Validator:** text at most 40 characters; topics only letters, numbers, `/ _ -`;
   unknown skills or bad arguments, or a refusal mixed with other steps, become one refusal.
+  It also checks the plan against the command:
+  - **Only your words:** text must come from the command, so the elf never shows or
+    sends words it made up.
+  - **Only named topics:** a reply goes elsewhere only to a topic the command names
+    (`topic fred`), and every named topic must be valid and actually get a reply.
 - **Fast paths (no LLM):** exactly `/status`; `stop` cancels the running plan, drops
   queued commands and clears the matrix.
 - **Topic `plan`:** every LLM command publishes `{"command", "raw", "plan", "timing"}`.
@@ -81,15 +87,17 @@ schema and the validator; the board app and the Mac test runner both import it.
 
 AirFour reads 16 tok/s and writes 10.4 tok/s with Qwen 0.5B (Llama 1B: 6.9 and 3.9), so:
 
-- **Static prompt:** the system prompt is 254 tokens with Qwen's template and 276 with
-  Llama's. It never changes and the command comes last, so `cache_prompt` means each
-  command reads only its own ~15 tokens. No live state goes in the prompt; `get_yaw`
-  reads the yaw when the plan runs.
+- **Static prompt:** the system prompt plus 10 example turns is 485 tokens with Qwen's
+  template and 507 with Llama's. It never changes and the command comes last, so
+  `cache_prompt` means each command reads only its own ~10 tokens. That's over the
+  ~400 target: a 418-token version scored one test worse on each model and broke Fred's
+  pattern on Llama, and the extra length costs only at warm-up. No live state goes in
+  the prompt; `get_yaw` reads the yaw when the plan runs.
 - **Template asked once:** the chat template is fetched from the server once and reused,
   so the prefix stays byte-identical. Llama 3.2's template contains today's date.
 - **Always running, warmed at start:** `llama-server` runs all the time as a user service
   (`board/llama/`). At startup the app sends one dummy command, retrying every 10 s, so
-  the first real command doesn't pay for the whole prompt (about 16 s with Qwen).
+  the first real command doesn't pay for the whole prompt (about 30 s with Qwen).
 
 Install `llama-server` on the board once `~/llama.cpp` has finished building:
 
