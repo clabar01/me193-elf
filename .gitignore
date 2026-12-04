@@ -1,0 +1,10 @@
+# Models
+*.gguf
+models/
+
+# Python
+__pycache__/
+.venv/
+
+# macOS
+.DS_Store
