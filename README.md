@@ -121,3 +121,15 @@ python tools/run_tests.py --label llama3.2-1b  --board-rates 6.9,3.9   # after r
 multi-step, yaw, out-of-scope, nonsense, too long, bad topic). `run_tests.py` writes
 `results/<label>.csv` with pass/fail, why, the read/write time split and token counts,
 plus a board-time estimate when you give `--board-rates`.
+
+### Results (31 commands, `results/*.csv`)
+
+| | Qwen 0.5B, board | Llama 1B, board | Qwen 0.5B, Mac | Llama 1B, Mac |
+| --- | --- | --- | --- | --- |
+| Passed | 27/31 | 26/31 | 25/31 | 26/31 |
+| Passed without the command checks | 24 | 23 | 21 | 23 |
+| Median per command | 2.6 s (read 0.8 + write 1.8) | 6.8 s (read 2.1 + write 4.7) | 0.09 s | 0.13 s |
+| Slowest command | 5.3 s | 12.9 s | 0.2 s | 0.26 s |
+| Warm-up (whole prompt, once) | 30 s (485 tokens) | ~73 s (507 tokens, estimate) | 0.1 s | 0.2 s |
+
+Per command the board reads a median of 10 new tokens (the rest is cached) and writes 16-17.
