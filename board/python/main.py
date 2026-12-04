@@ -20,7 +20,12 @@ Status JSON:
      "uptime_s": <s since this app started>, "last_command": <text or null>,
      "yaw_deg": <-180..180, CCW positive looking down on the board, or null>,
      "yaw_total_deg": <unwrapped>, "gyro_bias_dps": ..., "cal_std_dps": ...,
+     "i2c": {"wire": ["0x68", ...], "wire1": [...]} (null until the sketch's first scan),
+     "imu_bus": "Wire" | "Wire1" | null, "imu_addr": "0x68" | null,
      "client_id": ..., "ts": <board Unix time>}
+i2c lists the addresses that ACKed on each bus: Wire = header SDA/SCL pins,
+Wire1 = Qwiic connector. The sketch rescans every 5 s while the IMU is missing
+and uses the IMU on whichever bus it is found.
 last_command is the last command before the one being answered, so "/status"
 shows what was sent before it.
 
@@ -66,6 +71,9 @@ elf = {
     "bias": None,
     "cal_std": None,
     "yaw_at": 0.0,          # monotonic time of the last imu_yaw
+    "i2c": None,            # {"wire": [...], "wire1": [...]}
+    "imu_bus": None,
+    "imu_addr": None,
 }
 mqtt_up = threading.Event()
 
@@ -94,6 +102,9 @@ def status_dict(kind):
         "yaw_total_deg": round(s["yaw"], 1) if tracking else None,
         "gyro_bias_dps": None if s["bias"] is None else round(s["bias"], 3),
         "cal_std_dps": None if s["cal_std"] is None else round(s["cal_std"], 3),
+        "i2c": s["i2c"],
+        "imu_bus": s["imu_bus"],
+        "imu_addr": s["imu_addr"],
         "client_id": CLIENT_ID,
         "ts": round(time.time(), 3),
     }
@@ -106,6 +117,13 @@ def imu_yaw(yaw, gz, bias, cal_std, state):
         measured = cal_std >= 0         # the sketch sends -1 until it has measured the bias
         elf.update(yaw=float(yaw), imu_state=int(state), bias=float(bias) if measured else None,
                    cal_std=float(cal_std) if measured else None, yaw_at=time.monotonic())
+
+
+def i2c_scan(wire, wire1, imu_bus, imu_addr):
+    with lock:
+        elf.update(i2c={"wire": str(wire).split(), "wire1": str(wire1).split()},
+                   imu_bus=str(imu_bus) or None,
+                   imu_addr=f"0x{int(imu_addr):02X}" if int(imu_addr) else None)
 
 
 def on_scroll_done(*args):
@@ -210,6 +228,7 @@ def heartbeat_loop():
 
 Bridge.provide("imu_yaw", imu_yaw)
 Bridge.provide("scroll_done", on_scroll_done)
+Bridge.provide("i2c_scan", i2c_scan)
 Bridge.provide("elf_status", elf_status)
 threading.Thread(target=worker, daemon=True).start()
 client.connect_async(*BROKER, keepalive=30)

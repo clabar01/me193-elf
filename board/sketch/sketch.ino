@@ -1,8 +1,10 @@
 // me193_elf (AirFour), Stage 0: track yaw with the MPU-6050 and scroll text on
 // the LED matrix when Python asks.
 //
-// IMU: MPU-6050 at 0x68 (or 0x69 if AD0 is high) on Wire (labeled SDA/SCL
-// header pins), 100 kHz.
+// IMU: MPU-6050 at 0x68 (or 0x69 if AD0 is high), 100 kHz, on whichever bus
+// it answers: Wire (i2c2, the labeled SDA/SCL header pins) is tried first, then
+// Wire1 (i2c4, the Qwiic connector). Both buses are scanned at boot and every
+// I2C_SCAN_MS while the IMU is missing.
 // Yaw: integral of the sensor's Z gyro (Z as printed on the board, no remap:
 // with the board lying flat, Z is vertical and yaw is the heading). It starts at
 // 0. The gyro Z bias is measured over the first CAL_MS after boot, so the board
@@ -14,6 +16,9 @@
 //       every YAW_NOTIFY_MS. gz is bias-corrected; cal_std is -1 until the
 //       bias has been measured. state: 0 = calibrating,
 //       1 = tracking, 2 = sensor not responding (yaw frozen, retrying).
+//   Bridge.notify("i2c_scan", wire, wire1, imu_bus, imu_addr) every I2C_SCAN_MS.
+//       wire / wire1: addresses that ACKed, e.g. "0x3C 0x68" ("" = none).
+//       imu_bus: "Wire", "Wire1" or "" (IMU not found); imu_addr 0 if not found.
 //   Bridge.notify("elf_status", text)   log lines (also '#' lines on Monitor)
 //   Bridge.provide("scroll_text", text) scroll text once across the matrix
 //   Bridge.notify("scroll_done", n_cols) when that text has left the matrix
@@ -28,7 +33,10 @@
 #include <Arduino_LED_Matrix.h>
 
 const uint8_t MPU_ADDRS[2] = {0x68, 0x69};
-uint8_t mpuAddr = 0x68;            // the one that answered
+uint8_t mpuAddr = 0;                // the address that answered (0 = none)
+TwoWire *imuWire = nullptr;         // the bus it answered on
+const char *imuBusName = "";
+const uint32_t I2C_SCAN_MS = 5000;
 const uint32_t I2C_HZ = 100000;
 const uint32_t SAMPLE_US = 10000;              // 100 Hz
 const uint32_t CAL_MS = 2000;                  // gyro bias measurement at boot
@@ -41,6 +49,7 @@ const bool MATRIX_FLIP = false;                // true: rotate everything 180 de
 // Types used by function signatures: declared before any function, because the
 // Arduino builder puts its generated prototypes above the first function.
 struct Glyph { uint8_t cols[5]; };
+struct Bus { TwoWire *wire; const char *name; char found[96]; };
 
 // ---------- 5x7 font, ASCII 32..126: 5 columns per glyph, bit 0 = top row ----------
 const Glyph FONT[95] = {
@@ -213,18 +222,64 @@ void fmtFixed(char *buf, size_t size, float v, int decimals) {
   snprintf(buf, size, "%s%ld.%0*ld", q < 0 ? "-" : "", labs(q) / scale, decimals, labs(q) % scale);
 }
 
-bool initSensor() {
-  Wire.begin();
-  bool found = false;
-  for (uint8_t addr : MPU_ADDRS) {
-    if (mpu.begin(addr, &Wire)) {
-      mpuAddr = addr;
-      found = true;
-      break;
+// ---------- I2C buses and scan ----------
+Bus BUSES[2] = {{&Wire, "Wire", ""}, {&Wire1, "Wire1", ""}};
+uint32_t lastScanMs = 0;
+bool scannedOnce = false;
+
+void scanBus(Bus &b) {
+  b.wire->begin();
+  b.wire->setClock(I2C_HZ);
+  int len = 0;
+  b.found[0] = '\0';
+  for (uint8_t a = 1; a < 127; a++) {
+    b.wire->beginTransmission(a);
+    if (b.wire->endTransmission() == 0 && len < (int)sizeof(b.found) - 6) {
+      len += snprintf(b.found + len, sizeof(b.found) - len, "%s0x%02X", len ? " " : "", a);
     }
   }
-  if (!found) return false;
-  Wire.setClock(I2C_HZ);                         // after begin(), which may reset the bus clock
+}
+
+// Rescan while the IMU is missing (wiring being fixed); once it works, keep
+// resending the last scan so Python, which may start after the sketch, gets it.
+void updateScan() {
+  if (scannedOnce && millis() - lastScanMs < I2C_SCAN_MS) return;
+  lastScanMs = millis();
+  if (!scannedOnce || !sensorOk) {
+    for (Bus &b : BUSES) scanBus(b);
+    if (!scannedOnce) {
+      char line[220];
+      snprintf(line, sizeof(line), "I2C scan: Wire [%s], Wire1 [%s]", BUSES[0].found, BUSES[1].found);
+      status(line);
+    }
+    scannedOnce = true;
+  }
+  Bridge.notify("i2c_scan", BUSES[0].found, BUSES[1].found, imuBusName, (int)mpuAddr);
+}
+
+// ---------- IMU ----------
+bool initSensor() {
+  bool found = false;
+  for (Bus &b : BUSES) {
+    b.wire->begin();
+    for (uint8_t addr : MPU_ADDRS) {
+      if (mpu.begin(addr, b.wire)) {
+        mpuAddr = addr;
+        imuWire = b.wire;
+        imuBusName = b.name;
+        found = true;
+        break;
+      }
+    }
+    if (found) break;
+  }
+  if (!found) {
+    mpuAddr = 0;
+    imuWire = nullptr;
+    imuBusName = "";
+    return false;
+  }
+  imuWire->setClock(I2C_HZ);                     // after begin(), which may reset the bus clock
   mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
   mpu.setGyroRange(MPU6050_RANGE_500_DEG);       // an elf being turned by hand, not running
   mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
@@ -236,8 +291,8 @@ bool initSensor() {
 bool readGz(float &gz) {
   sensors_event_t a, g, temp;
   mpu.getEvent(&a, &g, &temp);
-  Wire.beginTransmission(mpuAddr);
-  if (Wire.endTransmission() != 0) return false;
+  imuWire->beginTransmission(mpuAddr);
+  if (imuWire->endTransmission() != 0) return false;
   if (g.gyro.x == g.gyro.y && g.gyro.y == g.gyro.z &&
       a.acceleration.x == a.acceleration.y && a.acceleration.y == a.acceleration.z) return false;
   gz = g.gyro.z * RAD_TO_DEG;
@@ -270,9 +325,11 @@ void updateImu() {
       lastReinitMs = millis();
       sensorOk = initSensor();
       if (sensorOk) {
-        status("MPU-6050 re-init OK");
+        char line[64];
+        snprintf(line, sizeof(line), "MPU-6050 found on %s at 0x%02X", imuBusName, mpuAddr);
+        status(line);
       } else if (!reportedDown) {               // say it once, not every retry
-        status("MPU-6050 not responding (no ACK at 0x68 or 0x69), retrying every 0.5 s");
+        status("MPU-6050 not responding (no ACK at 0x68/0x69 on Wire or Wire1), retrying every 0.5 s");
       }
       reportedDown = !sensorOk;
     }
@@ -326,17 +383,19 @@ void setup() {
   lastReinitMs = millis();
   reportedDown = !sensorOk;
   if (sensorOk) {
-    char line[80];
-    snprintf(line, sizeof(line), "MPU-6050 ready at 0x%02X, measuring gyro bias: keep the board still", mpuAddr);
+    char line[96];
+    snprintf(line, sizeof(line), "MPU-6050 ready on %s at 0x%02X, measuring gyro bias: keep the board still",
+             imuBusName, mpuAddr);
     status(line);
   } else {
-    status("MPU-6050 not found (no ACK at 0x68 or 0x69), will keep retrying");
+    status("MPU-6050 not found (no ACK at 0x68/0x69 on Wire or Wire1), will keep retrying");
   }
   nextUs = micros();
 }
 
 void loop() {
   updateImu();
+  updateScan();
   updateScroll();
   notifyYaw();
 }

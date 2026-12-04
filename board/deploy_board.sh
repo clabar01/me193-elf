@@ -5,8 +5,9 @@
 #   BOARD=arduino@<board IP> board/deploy_board.sh   # if airfour.local doesn't resolve
 #
 # Copies app.yaml, python/ and sketch/. 'app start' fails while another app runs, so
-# the running app (usually the default app) is stopped first. This never changes the
-# board's default app: after a reboot the default app comes back, not me193_elf.
+# the running app is stopped first. This never changes the board's default app; to
+# make the elf start at boot (done 2026-12-04):
+#   ssh arduino@airfour.local arduino-app-cli properties set default ~/ArduinoApps/me193_elf
 # 'app start' recompiles and reflashes the MCU (a few minutes), so power-cycle the
 # board afterwards before trusting it, keeping it still for the 2 s gyro calibration.
 set -euo pipefail
@@ -14,7 +15,7 @@ cd "$(dirname "$0")/.."
 
 case "${1:-}" in
   "") ;;
-  -h | --help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h | --help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "unknown option: $1 (use --help)" >&2; exit 2 ;;
 esac
 
@@ -35,7 +36,11 @@ for app in $running; do
 done
 echo "starting me193_elf (compiles and flashes the sketch: a few minutes)"
 ssh "$BOARD" "timeout -k 5 420 arduino-app-cli app start ~/$APP"
-echo "default app is still: $(ssh "$BOARD" 'arduino-app-cli properties get default' 2>&1)"
+default=$(ssh "$BOARD" 'arduino-app-cli properties get default' 2>&1)
+echo "$default"
 echo
-echo ">>> The MCU was reflashed: POWER-CYCLE THE BOARD before trusting it, then"
-echo ">>> 'arduino-app-cli app start ~/$APP' on the board (it is not the default app)."
+echo ">>> The MCU was reflashed: POWER-CYCLE THE BOARD before trusting it."
+if [[ "$default" != *"/me193_elf)"* ]]; then
+  echo ">>> me193_elf is NOT the default app: after the power cycle, run"
+  echo ">>> 'arduino-app-cli app start ~/$APP' on the board."
+fi
