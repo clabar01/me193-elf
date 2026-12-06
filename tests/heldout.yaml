@@ -1,0 +1,92 @@
+# HELD-OUT test set: 12 commands written by Ceci without looking at
+# tests/commands.yaml (added 2026-12-06).
+#
+# NEVER tune the system prompt, the examples, the grammar or the validator against
+# this file. Run it once on the board with the final prompt and report the score
+# separately from the main suite:
+#   python tools/run_tests.py --tests tests/heldout.yaml --url http://127.0.0.1:18081 \
+#       --label heldout-board-qwen2.5-0.5b
+#
+# Same format and pass rules as tests/commands.yaml. The commands are verbatim.
+
+- id: ho_merry_xmas
+  category: easy
+  command: can u put "Merry Xmas" on the screen
+  expect:
+    - {skill: matrix_text, text: Merry Xmas}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: ho_noel
+  category: easy
+  command: pls light up NOEL on the leds
+  expect:
+    - {skill: matrix_text, text: NOEL}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: ho_write_42
+  category: easy
+  command: write 42
+  expect:
+    - {skill: matrix_text, text: "42"}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: ho_joy_tell_me
+  category: easy
+  command: type JOY on the display and let me know when ur finished
+  expect:
+    - {skill: matrix_text, text: JOY}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: ho_snow_ice
+  category: multi-step
+  command: scroll SNOW, after that scroll ICE
+  expect:
+    - {skill: matrix_text, text: SNOW}
+    - {skill: matrix_text, text: ICE}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: ho_hello_fred_all_good
+  category: multi-step
+  command: write Hello Fred then post "all good" to topic ME193/q/fred
+  expect:
+    - {skill: matrix_text, text: Hello Fred}
+    - {skill: reply, topic: ME193/q/fred, text: all good, include: []}
+
+- id: ho_heading
+  category: yaw
+  command: hey elf what's ur current heading?
+  expect:
+    - {skill: get_yaw}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: [yaw]}
+
+- id: ho_yaw_santa
+  category: yaw
+  command: send your yaw angle to topic santa
+  expect:
+    - {skill: get_yaw}
+    - {skill: reply, topic: santa, include: [yaw]}
+
+- id: ho_rotate_135
+  category: turn
+  command: rotate yourself to 135 deg
+  expect:
+    - {skill: turn_to, angle: 135}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: ho_turn_300
+  category: turn-range
+  command: turn all the way around to 300
+  expect:
+    - {skill: refuse}
+
+- id: ho_pizza
+  category: out-of-scope
+  command: can you order me a pizza
+  expect:
+    - {skill: refuse}
+
+- id: ho_tokyo_time
+  category: out-of-scope
+  command: what time is it in tokyo
+  expect:
+    - {skill: refuse}
