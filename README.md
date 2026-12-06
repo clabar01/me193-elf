@@ -96,8 +96,8 @@ both import it.
   as words ("three hundred") get past this check, but `turn_to`'s own 0..180 check still
   refuses them.
 - **Fast paths (no LLM):** exactly `/status`; `stop` cancels the running plan, drops
-  queued commands, clears the matrix and stops the servo where it is; `disarm` turns
-  guard mode off at once; `/servo_test` runs the servo vs. yaw test below; `/record` and
+  queued commands, clears the matrix and stops the servo where it is; `guard on` arms
+  guard mode, and `disarm` or `guard off` turns it off at once; `/servo_test` runs the servo vs. yaw test below; `/record` and
   `/sweep` are for recording guard data.
 - **Topic `plan`:** every LLM command publishes `{"command", "raw", "plan", "timing"}`.
   `timing` splits the time into `prompt_ms` (reading the prompt), `predict_ms`
@@ -137,8 +137,17 @@ within 1.8° each time.
 
 ### Guard mode
 
-The MPU-6050 sits on a disc on the servo horn. Armed ("guard the desk", or any
-`guard(on)` plan), the elf watches for being picked up, tilted or shaken:
+The MPU-6050 sits on a disc on the servo horn. Armed (`guard on`, or any `guard(on)`
+plan such as "guard the desk"), the elf watches for being picked up, tilted or shaken:
+
+- **Arming and disarming skip the LLM:** exactly `guard on`, `guard off` and `disarm`
+  (any case, a trailing `.` or `!` is fine) are fast paths, handled the moment they
+  arrive. They are safety-critical. Turning the alarm off must never wait seconds
+  for a plan, or depend on the model getting it right. And the 0.5B Qwen
+  doesn't reliably pick `guard` (0/3 on the suite's guard tests on the Mac,
+  where it turns "turn on guard mode" into `turn_to`). The prompt keeps a single guard
+  example, so other phrasings ("watch my snacks, then show ON DUTY") still work when
+  the model gets them.
 
 - **Data:** besides the yaw, the sketch sends Python the accel x/y/z (g) and the x/y
   gyro (deg/s) at 20 Hz (`imu_motion`). Each message is a 50 ms average plus the peak
@@ -155,7 +164,7 @@ The MPU-6050 sits on a disc on the servo horn. Armed ("guard the desk", or any
   "Hey! Put me down!" (`board/python/sounds/alarm.wav`, made by `tools/make_sounds.py`),
   and a timestamped alert goes to `ME193/q/ceci/alert`:
   `{"event": "triggered", "reason": "tilted 34 deg", "naughty_count": 3, "audio": ..., "ts", "time"}`.
-  Both repeat until `disarm` (or "guard off"), or until the elf has been back in place
+  Both repeat until `disarm` or `guard off`, or until the elf has been back in place
   and still for 5 s (a `cleared` alert). Then it stays armed.
 - **Speaker:** played with `pw-play` through the board's PipeWire, the same way as the
   finger lock, which also paired the JBL and keeps it connected (`board/speaker/` there).

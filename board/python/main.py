@@ -28,8 +28,13 @@ Fast paths (answered at once, never sent to the LLM):
                            to servo_test: {"step", "commanded_deg", "commanded_change_deg",
                            "yaw_change_deg", "yaw_std_deg", "ts"} (changes are from
                            the first 90). tools/servo_yaw_test.py saves them as CSV.
-    "disarm" (any case)  -> guard off at once, alarm stopped (the LLM's guard(off)
-                           does the same, slower)
+    "guard on"           -> arm guard mode, reply "guard on" (or the no-sound note)
+    "disarm", "guard off" -> guard off at once, alarm stopped, reply "disarmed"
+                           These three are exact (any case, extra spaces and a
+                           trailing . or ! ignored) and never reach the LLM: guard
+                           mode is safety-critical, and Qwen 0.5B doesn't reliably
+                           pick guard() for them. The LLM's guard skill still
+                           handles other phrasings ("watch my snacks").
     exactly "/record <label> <seconds>" -> record the sketch's imu_motion messages for
                            1..60 s (label: letters, digits, _ -) and publish them to
                            imu_record: {"label", "cols", "rows"} chunks, then
@@ -140,6 +145,7 @@ SERVO_AVG_S = 0.5           # servo test: average the yaw over this long
 ALARM_TEXT = "PUT ME DOWN"
 ALARM_REPEAT_S = (13 + 6 * len(ALARM_TEXT)) * SCROLL_STEP_S + 0.5   # one scroll, then again
 GUARD_FILE = Path(__file__).resolve().parent.parent / "data" / "guard.json"
+GUARD_OFF_WORDS = ("disarm", "guard off")   # exact fast paths, see on_message
 RECORD_RE = re.compile(r"^/record ([A-Za-z0-9_-]{1,30}) (\d{1,2})$")
 RECORD_COLS = ["t", "ax", "ay", "az", "gx", "gy", "gxy_peak", "adev_peak", "moving"]
 CLIENT_ID = f"me193-elf-{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
@@ -334,6 +340,15 @@ def guard_on():
     publish_alert("armed", "guard on", audio_note(found))
     if not found["connected"]:
         client.publish(REPLY_TOPIC, f"Guard on, but no sound: {found['error']}", qos=1)
+    return found["connected"]
+
+
+def guard_on_reply():
+    try:
+        if guard_on():                              # else guard_on already replied
+            client.publish(REPLY_TOPIC, "guard on", qos=1)
+    except Exception as e:
+        logger.error(f"guard on failed: {e}")
 
 
 def guard_off(reason):
@@ -384,6 +399,7 @@ def on_message(client, userdata, msg):
     if msg.retain:
         logger.info(f"ignoring retained command {text[:60]!r}")
         return
+    exact = " ".join(text.rstrip(".!").lower().split())    # case, spaces, trailing . or ! ignored
     try:
         if text == "/status":                       # fast path, even while a plan runs
             publish_status("status")
@@ -391,16 +407,18 @@ def on_message(client, userdata, msg):
         elif text in ("/servo_test", "/sweep"):
             commands.put(text)                      # runs in the worker, after any plan
             return
-        elif text.rstrip(".!").strip().lower() == "disarm":
-            guard_off("disarm")
+        elif exact in GUARD_OFF_WORDS:              # safety-critical: never the LLM
+            guard_off(exact)
             client.publish(REPLY_TOPIC, "disarmed", qos=1)
+        elif exact == "guard on":
+            threading.Thread(target=guard_on_reply, daemon=True).start()   # pw-dump: off the MQTT thread
         elif RECORD_RE.match(text):
             label, seconds = RECORD_RE.match(text).groups()
             if not 1 <= int(seconds) <= 60:
                 client.publish(IMU_RECORD_TOPIC, json.dumps({"error": "seconds must be 1..60"}), qos=1)
             else:
                 threading.Thread(target=record, args=(label, int(seconds)), daemon=True).start()
-        elif text.rstrip(".!").strip().lower() == "stop":
+        elif exact == "stop":
             stop()
         else:
             commands.put(text)
