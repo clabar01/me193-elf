@@ -52,6 +52,8 @@ def compare(expected, plan):
                 return f"step {i + 1} topic {have!r} != {want!r}"
             if key == "include" and set(have or []) != set(want):
                 return f"step {i + 1} include {have} != {want}"
+            if key not in ("text", "topic", "include") and have != want:
+                return f"step {i + 1} {key} {have!r} != {want!r}"
     return None
 
 

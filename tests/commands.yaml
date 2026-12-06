@@ -6,6 +6,7 @@
 #   text    same after ignoring case, surrounding spaces and trailing . ! ?
 #   topic   exactly equal (the validator fills in ME193/q/ceci/reply when empty)
 #   include same set
+#   angle   exactly equal
 # Arguments left out are not checked (e.g. the wording of "I am done" or of a
 # refusal reason). None of these commands are the examples in the system prompt.
 
@@ -197,4 +198,70 @@
 - id: bad_topic_plus
   category: bad-topic
   command: send hi to topic ME193/+/reply
+  expect: [{skill: refuse}]
+
+- id: turn_angle
+  category: turn
+  command: turn to 120 degrees
+  expect:
+    - {skill: turn_to, angle: 120}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: turn_left_edge
+  category: turn
+  command: rotate to 0
+  expect:
+    - {skill: turn_to, angle: 0}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: turn_center
+  category: turn
+  command: face 90 degrees
+  expect:
+    - {skill: turn_to, angle: 90}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: turn_sweep
+  category: turn
+  command: do a sweep
+  expect:
+    - {skill: sweep}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: turn_then_show
+  category: turn
+  command: turn to 30 and then show HI
+  expect:
+    - {skill: turn_to, angle: 30}
+    - {skill: matrix_text, text: HI}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: turn_then_yaw
+  category: turn
+  command: turn to 150 and tell me your yaw
+  expect:
+    - {skill: turn_to, angle: 150}
+    - {skill: get_yaw}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: [yaw]}
+
+- id: turn_sweep_fred
+  category: turn
+  command: scan the room, then send ok to topic fred
+  expect:
+    - {skill: sweep}
+    - {skill: reply, topic: fred, text: ok, include: []}
+
+- id: range_high
+  category: turn-range
+  command: turn to 270 degrees
+  expect: [{skill: refuse}]
+
+- id: range_negative
+  category: turn-range
+  command: rotate to -30
+  expect: [{skill: refuse}]
+
+- id: range_full_circle
+  category: turn-range
+  command: spin around 360 degrees
   expect: [{skill: refuse}]

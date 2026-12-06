@@ -23,6 +23,8 @@ cache_prompt only reads the ~15 new tokens of each command. Nothing live
 Skills:
     matrix_text(text)            scroll text on the LED matrix
     get_yaw()                    read the current yaw
+    turn_to(angle)               turn the elf (servo) to angle, 0..180 (90 = centered)
+    sweep()                      look around: 0 -> 180 -> back to 90
     reply(topic, text, include)  publish text to topic; include ["yaw"] appends
                                  the yaw ("My yaw is 12.3 deg"). All optional:
                                  topic defaults to DEFAULT_TOPIC, include to [],
@@ -35,6 +37,7 @@ validate() runs before anything is executed. Anything wrong turns the whole
 plan into one refusal (never half-do a command):
     - known skills with the right arguments only, at most MAX_STEPS steps
     - text at most MAX_TEXT characters
+    - turn_to angles 0..180 only (anything else: "I can only look from 0 to 180")
     - topics only letters, digits, / _ - (no MQTT wildcards)
     - refuse mixed with other steps
 and, given the command:
@@ -58,12 +61,16 @@ MAX_GEN_TEXT = 80           # what the grammar lets the model write; longer is c
 MAX_REASON = 40             # refusal reasons are only generated, never checked, so keep them short
 MAX_STEPS = 4
 INCLUDES = ("yaw",)
+SERVO_MIN, SERVO_MAX = 0, 180
+RANGE_REASON = "I can only look from 0 to 180"
 TOPIC_RE = re.compile(r"^[A-Za-z0-9/_-]{1,100}$")
 
 SYSTEM_PROMPT = """You plan actions for a small desk elf. Output only a JSON list of steps.
 Skills:
 matrix_text(text): show text on the LED matrix. Only when asked to say, show, write, display or scroll something.
 get_yaw(): read the elf's heading (yaw).
+turn_to(angle): turn the elf to an angle from 0 to 180. 90 is straight ahead.
+sweep(): look around, from 0 to 180 and back to 90.
 reply(topic,text,include): send a message. Give topic only if the user names one, text only if the user gives it. include ["yaw"] adds the yaw.
 refuse(reason): everything else, like weather, news, questions, driving, walking, buying, devices, math, nonsense.
 Do every part of the command, in order. The text is the user's words without the command verb. The elf says "I am done" by itself at the end."""
@@ -77,11 +84,17 @@ EXAMPLES = [
     ("write OK, then send done to topic bob",
      '[{"skill":"matrix_text","text":"OK"},{"skill":"reply","topic":"bob","text":"done"}]'),
     ("show A then show B", '[{"skill":"matrix_text","text":"A"},{"skill":"matrix_text","text":"B"}]'),
+    ("show Yes, then send ok to topic amy",
+     '[{"skill":"matrix_text","text":"Yes"},{"skill":"reply","topic":"amy","text":"ok"}]'),
     ("what is your yaw?", '[{"skill":"get_yaw"},{"skill":"reply","include":["yaw"]}]'),
     ("post your heading on topic x/y", '[{"skill":"get_yaw"},{"skill":"reply","topic":"x/y","include":["yaw"]}]'),
     ("will it rain today?", '[{"skill":"refuse","reason":"I can\'t check the weather"}]'),
     ("drive me to Boston", '[{"skill":"refuse","reason":"I can\'t drive"}]'),
-    ("turn on the fan", '[{"skill":"refuse","reason":"I can\'t control devices"}]'),
+    ("turn to 45", '[{"skill":"turn_to","angle":45}]'),
+    ("turn to 45, then show Yo", '[{"skill":"turn_to","angle":45},{"skill":"matrix_text","text":"Yo"}]'),
+    ("look around", '[{"skill":"sweep"}]'),
+    ("face 200 degrees", '[{"skill":"turn_to","angle":200}]'),     # validate() refuses it
+    ("switch on the fan", '[{"skill":"refuse","reason":"I can\'t control devices"}]'),
     ("blorp zib", '[{"skill":"refuse","reason":"I don\'t understand"}]'),
 ]
 
@@ -89,9 +102,12 @@ EXAMPLES = [
 # no whitespace anywhere, keys in a fixed order, optional reply fields.
 PLAN_GRAMMAR = r"""
 root    ::= "[" step ("," step){0,%(more)d} "]"
-step    ::= show | yaw | reply | refuse
+step    ::= show | yaw | turn | sweep | reply | refuse
 show    ::= "{\"skill\":\"matrix_text\",\"text\":" text "}"
 yaw     ::= "{\"skill\":\"get_yaw\"}"
+turn    ::= "{\"skill\":\"turn_to\",\"angle\":" angle "}"
+sweep   ::= "{\"skill\":\"sweep\"}"
+angle   ::= "-"? [0-9]{1,4}
 reply   ::= "{\"skill\":\"reply\"" ("," "\"topic\":" topic)? ("," "\"text\":" text)? ("," "\"include\":[\"yaw\"]")? "}"
 refuse  ::= "{\"skill\":\"refuse\",\"reason\":" reason "}"
 text    ::= "\"" char{1,%(gen)d} "\""
@@ -236,6 +252,17 @@ def _check_step(step):
             return f"reply text is longer than {MAX_TEXT} characters"
         if not isinstance(include, list) or any(i not in INCLUDES for i in include):
             return f"include may only list {', '.join(INCLUDES)}"
+    elif skill == "turn_to":
+        if set(args) != {"angle"}:
+            return "turn_to takes only angle"
+        angle = args["angle"]
+        if isinstance(angle, bool) or not isinstance(angle, (int, float)):
+            return "turn_to needs an angle"
+        if not SERVO_MIN <= angle <= SERVO_MAX:
+            return RANGE_REASON
+    elif skill == "sweep":
+        if args:
+            return "sweep takes no arguments"
     elif skill == "refuse":
         if set(args) != {"reason"} or not isinstance(args["reason"], str):
             return "refuse takes only reason"
@@ -287,6 +314,14 @@ def validate(raw, command=None):
                 and not _from_command(s["text"], command):
             return refusal("I can only use words you give me")
         clean.append(s)
+    # A reply with the yaw needs a get_yaw before it (main.py would read the yaw
+    # anyway; this keeps the plan honest about what it does).
+    fixed = []
+    for s in clean:
+        if s["skill"] == "reply" and "yaw" in s["include"] and not any(f["skill"] == "get_yaw" for f in fixed):
+            fixed.append({"skill": "get_yaw"})
+        fixed.append(s)
+    clean = fixed
     if clean[-1]["skill"] != "reply":
         if any(s["skill"] == "reply" for s in clean):
             pass                                    # it already replied; don't add a second one

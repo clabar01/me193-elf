@@ -1,5 +1,15 @@
-// me193_elf (AirFour), Stage 0: track yaw with the MPU-6050 and scroll text on
-// the LED matrix when Python asks.
+// me193_elf (AirFour): track yaw with the MPU-6050, scroll text on the LED
+// matrix and turn the elf with a micro servo when Python asks.
+//
+// Servo: signal D9, power 5V, ground GND. It spins the whole elf, so it moves
+// slowly (SERVO_DEG_PER_S, 1 degree at a time) to keep the elf from wobbling.
+// At boot it goes to 90 (centered) BEFORE the gyro bias is measured, so the
+// centering move can't spoil the bias. Angles are clamped to 0..180.
+// The servo is only driven while it moves: SERVO_HOLD_MS after it arrives it is
+// detached, so it can't quiver while idle (this core makes the pulses in software,
+// and they jitter when the board is busy) and its buzz can't disturb the yaw. The
+// next move re-attaches it at the angle it was left at. At boot it creeps to 90
+// with short bursts of pulses (servoSoftStart), because where it starts is unknown.
 //
 // IMU: MPU-6050 at 0x68 (or 0x69 if AD0 is high), 100 kHz, on whichever bus
 // it answers: Wire (i2c2, the labeled SDA/SCL header pins) is tried first, then
@@ -23,15 +33,20 @@
 //   Bridge.provide("scroll_text", text) scroll text once across the matrix
 //   Bridge.notify("scroll_done", n_cols) when that text has left the matrix
 //   Bridge.provide("matrix_clear")      stop any scroll and blank the matrix ("stop")
+//   Bridge.provide("servo_to", angle)   start moving the servo to angle (clamped 0..180)
+//   Bridge.provide("servo_stop")        stop the servo where it is now ("stop")
+//   Bridge.notify("servo_done", angle)  the servo has reached its target (or stopped)
+//                                       and been released, so it is idle and still
 //
 // Libraries: Arduino_RouterBridge, Adafruit MPU6050 (+ Adafruit Unified Sensor
-// and Adafruit BusIO). Arduino_LED_Matrix comes with the board package.
+// and Adafruit BusIO), Servo. Arduino_LED_Matrix comes with the board package.
 
 #include <Arduino_RouterBridge.h>
 #include <Wire.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include <Arduino_LED_Matrix.h>
+#include <Servo.h>
 
 const uint8_t MPU_ADDRS[2] = {0x68, 0x69};
 uint8_t mpuAddr = 0;                // the address that answered (0 = none)
@@ -46,6 +61,12 @@ const uint32_t YAW_NOTIFY_MS = 100;
 const uint32_t REINIT_PERIOD_MS = 500;
 const uint32_t SCROLL_STEP_MS = 80;            // one column per step
 const bool MATRIX_FLIP = false;                // true: rotate everything 180 degrees
+const int SERVO_PIN = 9;
+const int SERVO_HOME = 90;                     // centered: attach the horn here
+const int SERVO_DEG_PER_S = 30;                // slow, so the elf doesn't wobble (0->180 takes 6 s)
+const uint32_t SERVO_HOLD_MS = 300;            // keep driving this long after arriving, then detach
+const int SERVO_BOOT_BURSTS = 16;              // boot soft start: bursts of 1-4 pulses...
+const uint32_t SERVO_BOOT_REST_MS = 100;       // ...with this rest between them
 
 // Types used by function signatures: declared before any function, because the
 // Arduino builder puts its generated prototypes above the first function.
@@ -200,6 +221,96 @@ void updateScroll() {
     return;
   }
   drawScroll();
+}
+
+// ---------- Servo ----------
+// servo_to / servo_stop run on the Bridge thread, so they only set the target;
+// loop() moves one degree every 1000 / SERVO_DEG_PER_S ms, holds SERVO_HOLD_MS
+// at the target, then releases the servo and reports servo_done.
+Servo elfServo;
+int servoPos = SERVO_HOME;                     // where the servo was last written
+volatile int servoTarget = SERVO_HOME;
+volatile bool servoMoving = false;
+bool servoHolding = false;                     // arrived, still driven until SERVO_HOLD_MS
+uint32_t lastServoStepMs = 0;
+uint32_t servoArrivedMs = 0;
+
+// Wait for the end of the next pulse on the servo pin (20 ms period, 0.5-2.5 ms high).
+// Times out after 30 ms in case the pin can't be read back.
+void waitPulseEnd() {
+  uint32_t t0 = micros();
+  while (digitalRead(SERVO_PIN) == LOW && micros() - t0 < 25000) {}
+  while (digitalRead(SERVO_PIN) == HIGH && micros() - t0 < 30000) {}
+}
+
+void servoAttach(int angle) {
+  if (!elfServo.attached()) elfServo.attach(SERVO_PIN);
+  elfServo.write(angle);
+}
+
+// Stop driving the servo. Released just after a pulse ends, so no pulse is cut short
+// (a short pulse would twitch it), with interrupts off because the pulse interrupt
+// reads the servo record that detach() frees. The pin is left LOW.
+void servoRelease() {
+  if (!elfServo.attached()) return;
+  waitPulseEnd();
+  noInterrupts();
+  elfServo.detach();
+  digitalWrite(SERVO_PIN, LOW);
+  interrupts();
+}
+
+// Boot: the servo's position is unknown, so instead of one jump to 90 it gets short
+// bursts of pulses (1 to 4, 20 ms each) with rests in between, and creeps there.
+void servoSoftStart() {
+  for (int i = 0; i < SERVO_BOOT_BURSTS; i++) {
+    servoAttach(SERVO_HOME);
+    for (int p = 1; p < 1 + i * 4 / SERVO_BOOT_BURSTS; p++) waitPulseEnd();
+    servoRelease();                              // ends after one more pulse
+    delay(SERVO_BOOT_REST_MS);
+  }
+  servoAttach(SERVO_HOME);                       // then hold it there briefly
+  delay(SERVO_HOLD_MS + 200);
+  servoRelease();
+  servoPos = SERVO_HOME;
+}
+
+void servo_to(int angle) {
+  servoTarget = constrain(angle, 0, 180);
+  servoMoving = true;
+}
+
+void servo_stop() {
+  servoTarget = servoPos;
+  servoMoving = true;                            // reports servo_done at once
+}
+
+void updateServo() {
+  if (servoMoving) {
+    if (millis() - lastServoStepMs < 1000 / SERVO_DEG_PER_S) return;
+    lastServoStepMs = millis();
+    int target = servoTarget;
+    if (servoPos == target) {
+      servoMoving = false;
+      if (elfServo.attached()) {                 // hold a moment, then release
+        servoHolding = true;
+        servoArrivedMs = millis();
+      } else {                                   // nothing to do (already there, or stop)
+        Bridge.notify("servo_done", servoPos);
+      }
+      return;
+    }
+    servoHolding = false;
+    if (!elfServo.attached()) servoAttach(servoPos);   // pick up where it was left
+    servoPos += (target > servoPos) ? 1 : -1;
+    elfServo.write(servoPos);
+    return;
+  }
+  if (servoHolding && millis() - servoArrivedMs >= SERVO_HOLD_MS) {
+    servoHolding = false;
+    servoRelease();
+    Bridge.notify("servo_done", servoPos);
+  }
 }
 
 // ---------- IMU and yaw ----------
@@ -393,6 +504,10 @@ void setup() {
   show();
   Bridge.provide("scroll_text", scroll_text);
   Bridge.provide("matrix_clear", matrix_clear);
+  Bridge.provide("servo_to", servo_to);
+  Bridge.provide("servo_stop", servo_stop);
+
+  servoSoftStart();                              // center (and release) first, then measure the gyro bias
 
   sensorOk = initSensor();
   lastReinitMs = millis();
@@ -412,5 +527,6 @@ void loop() {
   updateImu();
   updateScan();
   updateScroll();
+  updateServo();
   notifyYaw();
 }

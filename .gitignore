@@ -8,3 +8,6 @@ __pycache__/
 
 # macOS
 .DS_Store
+
+# Board SSH target for this network (see board/board_host.sh)
+board/.board

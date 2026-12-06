@@ -62,6 +62,17 @@ def test_command_checks():
     assert skills(V('[{"skill":"matrix_text","text":"Hi"}]', "Hi!")) == ["matrix_text", "reply"]
 
 
+def test_turns():
+    assert skills(V('[{"skill":"turn_to","angle":0}]')) == ["turn_to", "reply"]
+    assert skills(V('[{"skill":"turn_to","angle":180},{"skill":"sweep"}]')) == ["turn_to", "sweep", "reply"]
+    for bad in (181, -1, 270, 360):
+        p = V(json.dumps([{"skill": "turn_to", "angle": bad}]))
+        assert p == {"steps": [{"skill": "refuse", "reason": planner.RANGE_REASON}]}, bad
+    assert skills(V('[{"skill":"turn_to","angle":"left"}]')) == ["refuse"]
+    assert skills(V('[{"skill":"turn_to"}]')) == ["refuse"]
+    assert skills(V('[{"skill":"sweep","speed":1}]')) == ["refuse"]
+
+
 def test_text_limit_is_40():
     assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 40}]})) == ["matrix_text", "reply"]
     assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 41}]})) == ["refuse"]
@@ -106,8 +117,11 @@ def test_compare():
 
 def test_prompt_and_grammar():
     assert planner.PLAN_GRAMMAR.lstrip().startswith("root")
-    for cmd, plan in planner.EXAMPLES:          # every example is a plan the validator accepts
-        assert skills(V(plan, cmd))[0] == json.loads(plan)[0]["skill"], cmd
+    for cmd, plan in planner.EXAMPLES:          # every example is a plan the validator accepts...
+        want = json.loads(plan)[0]["skill"]
+        if cmd == "face 200 degrees":           # ...except this one, which shows it refusing
+            want = "refuse"
+        assert skills(V(plan, cmd))[0] == want, cmd
     text = planner.SYSTEM_PROMPT + "".join(c + p for c, p in planner.EXAMPLES)
     assert planner.PLACEHOLDER not in text
 

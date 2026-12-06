@@ -6,10 +6,10 @@
 #
 # Needs ~/llama.cpp/build/bin/llama-server to exist (it doesn't build it) and
 # the GGUF in ~/models on the board. Run it again to switch models.
-# Logs:  ssh arduino@airfour.local journalctl --user -u me193-llama -f
+# Logs:  ssh $BOARD journalctl --user -u me193-llama -f
 set -euo pipefail
-BOARD=${BOARD:-arduino@airfour.local}
 cd "$(dirname "$0")"
+source ../board_host.sh
 case "${1:-qwen}" in
   qwen)  MODEL=qwen2.5-0.5b-instruct-q4_k_m.gguf ;;
   llama) MODEL=Llama-3.2-1B-Instruct-Q4_K_M.gguf ;;

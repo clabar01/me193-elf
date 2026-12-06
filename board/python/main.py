@@ -15,13 +15,22 @@ client ID per run, topics under ME193/q/ceci:
 Fast paths (answered at once, never sent to the LLM):
     exactly "/status"   -> publish the status JSON (not retained)
     "stop" (any case)   -> cancel the current plan and anything queued, clear the
-                           matrix, publish "stopped" to reply. A plan still being
-                           thought about is thrown away when the LLM answers.
+                           matrix, stop the servo where it is, publish "stopped"
+                           to reply. A plan still being thought about is thrown
+                           away when the LLM answers.
+    exactly "/servo_test" -> (queued like a command, no LLM) turn to 90, 0, 90,
+                           180 and back to 90; at each stop wait SERVO_SETTLE_S,
+                           average the yaw over SERVO_AVG_S and publish a JSON row
+                           to servo_test: {"step", "commanded_deg", "commanded_change_deg",
+                           "yaw_change_deg", "yaw_std_deg", "ts"} (changes are from
+                           the first 90). tools/servo_yaw_test.py saves them as CSV.
 Everything else goes, one command at a time, to llama-server (ELF_LLM_URL,
 /completion with a JSON schema, temperature 0, cache_prompt) for a plan
 (planner.py), which is validated and then executed step by step:
     matrix_text(text)   scroll text, wait until it has scrolled off
     get_yaw()           read the yaw for later steps
+    turn_to(angle)      turn the servo (and the elf), wait until it gets there
+    sweep()             turn to 0, then 180, then back to 90
     reply(topic, text, include)  publish text (+ " <yaw> deg" for include ["yaw"])
     refuse(reason)      publish "Sorry, <reason>" to reply
 If llama-server can't be reached the elf replies "Sorry, my brain is offline".
@@ -42,6 +51,7 @@ Status JSON:
      "yaw_total_deg": <unwrapped>, "gyro_bias_dps": ..., "cal_std_dps": ...,
      "i2c": {"wire": ["0x68", ...], "wire1": [...]} (null until the sketch's first scan),
      "imu_bus": "Wire" | "Wire1" | null, "imu_addr": "0x68" | null,
+     "servo_deg": <last angle the servo reached, 90 after boot>,
      "llm": {"url": ..., "ok": <last call worked, null before the first>,
              "warm": <system prompt cached>, "last_ms": ..., "last_timing": {...}},
      "client_id": ..., "ts": <board Unix time>}
@@ -83,6 +93,7 @@ CMD_TOPIC = f"{TOPIC_PREFIX}/cmd"
 REPLY_TOPIC = f"{TOPIC_PREFIX}/reply"
 STATUS_TOPIC = f"{TOPIC_PREFIX}/status"
 PLAN_TOPIC = f"{TOPIC_PREFIX}/plan"
+SERVO_TEST_TOPIC = f"{TOPIC_PREFIX}/servo_test"
 planner.DEFAULT_TOPIC = REPLY_TOPIC     # same on the board; follows ELF_TOPIC_PREFIX in tests
 LLM_URL = os.environ.get("ELF_LLM_URL", "http://172.17.0.1:8081")
 LLM_TIMEOUT_S = 120.0
@@ -90,11 +101,15 @@ WARM_RETRY_S = 10.0
 HEARTBEAT_S = 10.0
 YAW_STALE_S = 2.0           # no imu_yaw for this long: yaw unknown
 SCROLL_STEP_S = 0.08        # must match SCROLL_STEP_MS in the sketch
+SERVO_DEG_PER_S = 30        # must match SERVO_DEG_PER_S in the sketch
+SERVO_SETTLE_S = 1.5        # servo test: wait after arriving before measuring
+SERVO_AVG_S = 0.5           # servo test: average the yaw over this long
 CLIENT_ID = f"me193-elf-{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
 
 START = time.monotonic()
 commands = queue.Queue()
 scroll_done = threading.Event()
+servo_done = threading.Event()
 lock = threading.Lock()
 cancel_epoch = [0]          # "stop" bumps this; a plan started under an older epoch stops
 elf = {
@@ -112,6 +127,7 @@ elf = {
     "i2c": None,            # {"wire": [...], "wire1": [...]}
     "imu_bus": None,
     "imu_addr": None,
+    "servo": 90,            # the sketch centers it at boot
 }
 mqtt_up = threading.Event()
 
@@ -145,6 +161,7 @@ def status_dict(kind):
         "i2c": s["i2c"],
         "imu_bus": s["imu_bus"],
         "imu_addr": s["imu_addr"],
+        "servo_deg": s["servo"],
         "llm": {"url": LLM_URL, "ok": s["llm_ok"], "warm": s["llm_warm"],
                 "last_ms": s["llm_ms"], "last_timing": s["llm_timing"]},
         "client_id": CLIENT_ID,
@@ -170,6 +187,12 @@ def i2c_scan(wire, wire1, imu_bus, imu_addr):
 
 def on_scroll_done(*args):
     scroll_done.set()
+
+
+def on_servo_done(angle):
+    with lock:
+        elf["servo"] = int(angle)
+    servo_done.set()
 
 
 def elf_status(text):
@@ -203,6 +226,9 @@ def on_message(client, userdata, msg):
         if text == "/status":                       # fast path, even while a plan runs
             publish_status("status")
             logger.info("answered /status")
+        elif text == "/servo_test":
+            commands.put(text)                      # runs in the worker, after any plan
+            return
         elif text.rstrip(".!").strip().lower() == "stop":
             stop()
         else:
@@ -242,10 +268,12 @@ def stop():
         except queue.Empty:
             break
     scroll_done.set()                       # wake a step waiting for its scroll
-    try:
-        Bridge.call("matrix_clear")
-    except Exception as e:
-        logger.warning(f"matrix_clear failed: {e}")
+    for fn in ("matrix_clear", "servo_stop"):
+        try:
+            Bridge.call(fn)
+        except Exception as e:
+            logger.warning(f"{fn} failed: {e}")
+    servo_done.set()
     client.publish(REPLY_TOPIC, "stopped", qos=1)
     logger.info(f"stop: plan cancelled, {dropped} queued command(s) dropped")
 
@@ -261,6 +289,58 @@ def scroll(text, epoch):
     timeout = (13 + 6 * len(text)) * SCROLL_STEP_S + 3.0
     if not scroll_done.wait(timeout) and not cancelled(epoch):
         logger.warning(f"no scroll_done from the sketch within {timeout:.1f} s")
+
+
+def turn(angle, epoch):
+    """Move the servo to angle (0..180) and wait until it gets there (or "stop")."""
+    angle = max(0, min(180, int(round(angle))))
+    with lock:
+        start = elf["servo"]
+    servo_done.clear()
+    try:
+        Bridge.call("servo_to", angle)
+    except Exception as e:
+        logger.error(f"servo_to failed: {e}")
+        return False
+    timeout = abs(angle - start) / SERVO_DEG_PER_S + 3.0
+    if not servo_done.wait(timeout) and not cancelled(epoch):
+        logger.warning(f"no servo_done from the sketch within {timeout:.1f} s")
+    return not cancelled(epoch)
+
+
+def mean_yaw(seconds):
+    """Average the unwrapped yaw over the next `seconds` (None if no IMU)."""
+    samples, end = [], time.monotonic() + seconds
+    while time.monotonic() < end:
+        with lock:
+            fresh = time.monotonic() - elf["yaw_at"] < YAW_STALE_S and elf["imu_state"] == 1
+            y = elf["yaw"]
+        if fresh:
+            samples.append(y)
+        time.sleep(0.1)
+    if not samples:
+        return None, None
+    m = sum(samples) / len(samples)
+    return m, (sum((v - m) ** 2 for v in samples) / len(samples)) ** 0.5
+
+
+def servo_test(epoch):
+    """Commanded servo angle vs. measured yaw change, for the writeup."""
+    ref = None
+    for i, angle in enumerate((90, 0, 90, 180, 90)):
+        if not turn(angle, epoch):
+            logger.info("servo test stopped")
+            return
+        time.sleep(SERVO_SETTLE_S)
+        yaw, std = mean_yaw(SERVO_AVG_S)
+        if ref is None:
+            ref = yaw
+        row = {"step": i, "commanded_deg": angle, "commanded_change_deg": angle - 90,
+               "yaw_change_deg": None if yaw is None or ref is None else round(yaw - ref, 2),
+               "yaw_std_deg": None if std is None else round(std, 3), "ts": round(time.time(), 3)}
+        client.publish(SERVO_TEST_TOPIC, json.dumps(row), qos=1)
+        logger.info(f"servo test: {row}")
+    client.publish(SERVO_TEST_TOPIC, json.dumps({"done": True}), qos=1)
 
 
 def current_yaw():
@@ -280,6 +360,12 @@ def run_plan(plan, epoch):
             scroll(step["text"], epoch)
         elif skill == "get_yaw":
             got_yaw = current_yaw()
+        elif skill == "turn_to":
+            turn(step["angle"], epoch)
+        elif skill == "sweep":
+            for angle in (0, 180, 90):
+                if not turn(angle, epoch):
+                    break
         elif skill == "reply":
             text = step["text"]
             if "yaw" in step["include"]:
@@ -343,7 +429,12 @@ def worker():
     while True:
         text = commands.get()
         try:
-            handle(text)
+            if text == "/servo_test":
+                with lock:
+                    elf["activity"] = "busy"
+                servo_test(cancel_epoch[0])
+            else:
+                handle(text)
         except Exception as e:      # one bad command must not stop the elf
             logger.error(f"command {text[:60]!r} failed: {e}")
         finally:
@@ -363,6 +454,7 @@ def heartbeat_loop():
 
 Bridge.provide("imu_yaw", imu_yaw)
 Bridge.provide("scroll_done", on_scroll_done)
+Bridge.provide("servo_done", on_servo_done)
 Bridge.provide("i2c_scan", i2c_scan)
 Bridge.provide("elf_status", elf_status)
 threading.Thread(target=worker, daemon=True).start()

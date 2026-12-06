@@ -2,12 +2,12 @@
 # Deploy the board app (board/) to AirFour as ~/ArduinoApps/me193_elf and start it.
 #
 #   board/deploy_board.sh
-#   BOARD=arduino@<board IP> board/deploy_board.sh   # if airfour.local doesn't resolve
+#   echo arduino@<board IP> > board/.board            # other network: see board/board_host.sh
 #
 # Copies app.yaml, python/ and sketch/. 'app start' fails while another app runs, so
 # the running app is stopped first. This never changes the board's default app; to
 # make the elf start at boot (done 2026-12-04):
-#   ssh arduino@airfour.local arduino-app-cli properties set default ~/ArduinoApps/me193_elf
+#   ssh $BOARD arduino-app-cli properties set default ~/ArduinoApps/me193_elf
 # 'app start' recompiles and reflashes the MCU (a few minutes), so power-cycle the
 # board afterwards before trusting it, keeping it still for the 2 s gyro calibration.
 set -euo pipefail
@@ -19,9 +19,10 @@ case "${1:-}" in
   *) echo "unknown option: $1 (use --help)" >&2; exit 2 ;;
 esac
 
-BOARD="${BOARD:-arduino@airfour.local}"
+source board/board_host.sh
 APP="ArduinoApps/me193_elf"
 
+echo "board: $BOARD"
 echo "copying board/app.yaml, python/, sketch/ to $BOARD:$APP/"
 ssh "$BOARD" "mkdir -p $APP/python $APP/sketch"
 scp -q board/app.yaml "$BOARD:$APP/"

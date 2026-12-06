@@ -40,8 +40,12 @@ Board app `me193_elf` in `board/` (App Lab layout: `app.yaml`, `python/`, `sketc
 Deploy (does not change the board's default app):
 
 ```bash
-board/deploy_board.sh                       # BOARD=arduino@<ip> if airfour.local fails
+board/deploy_board.sh                       # board at arduino@airfour.local
 ```
+
+On another network, put the board's SSH target in `board/.board` (not in git):
+`echo arduino@10.247.137.88 > board/.board`. Delete the file to go back to `airfour.local`;
+`BOARD=...` on the command line beats both. The deploy and llama scripts read it.
 
 Test from the Mac:
 
@@ -64,7 +68,10 @@ both import it.
 - **Skills:**
   - `matrix_text(text)` scrolls text on the matrix.
   - `get_yaw()` reads the yaw.
-  - `reply(topic, text, include)` publishes; `include: ["yaw"]` appends the yaw.
+  - `turn_to(angle)` turns the elf on its servo, 0 to 180 (90 is straight ahead).
+  - `sweep()` looks around: 0, then 180, then back to 90.
+  - `reply(topic, text, include)` publishes; `include: ["yaw"]` appends the yaw (the
+    validator puts a `get_yaw` before it if the model left that out).
   - `refuse(reason)` publishes "Sorry, <reason>".
 - **Compact output:** the model writes `[{"skill":"matrix_text","text":"Hi"}]` and the
   validator fills in the rest: a closing reply if there is none, topic `ME193/q/ceci/reply`,
@@ -72,32 +79,63 @@ both import it.
   tokens, about 2 s more per command on the board.
 - **Validator:** text at most 40 characters; topics only letters, numbers, `/ _ -`;
   unknown skills or bad arguments, or a refusal mixed with other steps, become one refusal.
+  An angle outside 0..180 becomes the refusal "I can only look from 0 to 180".
   It also checks the plan against the command:
   - **Only your words:** text must come from the command, so the elf never shows or
     sends words it made up.
   - **Only named topics:** a reply goes elsewhere only to a topic the command names
     (`topic fred`), and every named topic must be valid and actually get a reply.
 - **Fast paths (no LLM):** exactly `/status`; `stop` cancels the running plan, drops
-  queued commands and clears the matrix.
+  queued commands, clears the matrix and stops the servo where it is; `/servo_test`
+  runs the servo vs. yaw test below.
 - **Topic `plan`:** every LLM command publishes `{"command", "raw", "plan", "timing"}`.
   `timing` splits the time into `prompt_ms` (reading the prompt), `predict_ms`
   (writing the plan) and `overhead_ms`, with token counts. The app log has the same split.
+
+### The servo
+
+A micro servo turns the elf: signal on D9, power on 5V, ground on GND (the MPU-6050
+stays on the header I2C pins). The sketch drives it with the `Servo` library:
+
+- **Centered at boot:** it goes to 90° before the gyro calibration (so the move can't
+  spoil the bias), which is also the position to attach the horn in. Its starting
+  position is unknown, so it creeps there with short bursts of pulses instead of jumping.
+- **Not driven while idle:** 300 ms after reaching its target it is detached, and the
+  next move re-attaches it at the same angle. This core makes the servo pulses in
+  software and they jitter when the board is busy, so a held servo quivers; idle, it
+  can't, and its buzz can't disturb the yaw. `servo_done` means "arrived and released".
+- **Slow:** 1° every 33 ms (30°/s), so the elf doesn't wobble; 0 to 180 takes 6 s.
+  The sketch tells Python when it arrives (`servo_done`), and the plan waits for that.
+- **Clamped** to 0..180 in the sketch too, whatever Python sends.
+
+Commanded angle vs. measured yaw, for the writeup:
+
+```bash
+python tools/servo_yaw_test.py                # -> results/servo_yaw.csv, about 25 s
+```
+
+The elf turns 90, 0, 90, 180, 90; at each stop it settles 1.5 s, averages the yaw for
+0.5 s and publishes a row. The tool fits `yaw_change = gain x commanded_change`
+(gain near +1 or -1 means the IMU follows the servo) and writes the error per step.
+It warns if the IMU barely turned, which means the elf isn't on the horn.
 
 ### Speed on the board
 
 AirFour reads 16 tok/s and writes 10.4 tok/s with Qwen 0.5B (Llama 1B: 6.9 and 3.9), so:
 
-- **Static prompt:** the system prompt plus 10 example turns is 485 tokens with Qwen's
-  template and 507 with Llama's. It never changes and the command comes last, so
-  `cache_prompt` means each command reads only its own ~10 tokens. That's over the
-  ~400 target: a 418-token version scored one test worse on each model and broke Fred's
-  pattern on Llama, and the extra length costs only at warm-up. No live state goes in
-  the prompt; `get_yaw` reads the yaw when the plan runs.
+- **Static prompt:** the system prompt plus 15 example turns is 692 tokens with Qwen's
+  template (about 700 with Llama's). It never changes and the command comes last, so
+  `cache_prompt` means each command reads only its own ~11 tokens. That's well over the
+  ~400 target: the servo skills needed 5 more examples, and a 418-token version (before
+  the servo) already scored worse and broke Fred's pattern on Llama. The extra length
+  costs only at warm-up. No live state goes in the prompt; `get_yaw` reads the yaw when
+  the plan runs. Qwen is sensitive to the examples: reordering them moves its score by
+  about 2 tests either way.
 - **Template asked once:** the chat template is fetched from the server once and reused,
   so the prefix stays byte-identical. Llama 3.2's template contains today's date.
 - **Always running, warmed at start:** `llama-server` runs all the time as a user service
   (`board/llama/`). At startup the app sends one dummy command, retrying every 10 s, so
-  the first real command doesn't pay for the whole prompt (about 30 s with Qwen).
+  the first real command doesn't pay for the whole prompt (43 s with Qwen).
 
 Install `llama-server` on the board once `~/llama.cpp` has finished building:
 
@@ -115,21 +153,28 @@ python tests/test_planner.py                  # validator, offline
 llama-server -m models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 8081 -np 1 &
 python tools/run_tests.py --label qwen2.5-0.5b --board-rates 16,10.4
 python tools/run_tests.py --label llama3.2-1b  --board-rates 6.9,3.9   # after restarting with Llama
+
+# on the board itself, through a tunnel to its llama-server:
+ssh -f -N -L 18081:172.17.0.1:8081 $BOARD
+python tools/run_tests.py --url http://127.0.0.1:18081 --label board-qwen2.5-0.5b
 ```
 
-`tests/commands.yaml` has 31 commands with the plans they should produce (easy,
-multi-step, yaw, out-of-scope, nonsense, too long, bad topic). `run_tests.py` writes
+`tests/commands.yaml` has 41 commands with the plans they should produce (easy,
+multi-step, yaw, out-of-scope, nonsense, too long, bad topic, turn, out-of-range turn). `run_tests.py` writes
 `results/<label>.csv` with pass/fail, why, the read/write time split and token counts,
 plus a board-time estimate when you give `--board-rates`.
 
-### Results (31 commands, `results/*.csv`)
+### Results (41 commands, `results/*.csv`)
 
 | | Qwen 0.5B, board | Llama 1B, board | Qwen 0.5B, Mac | Llama 1B, Mac |
 | --- | --- | --- | --- | --- |
-| Passed | 27/31 | 26/31 | 25/31 | 26/31 |
-| Passed without the command checks | 24 | 23 | 21 | 23 |
-| Median per command | 2.6 s (read 0.8 + write 1.8) | 6.8 s (read 2.1 + write 4.7) | 0.09 s | 0.13 s |
-| Slowest command | 5.3 s | 12.9 s | 0.2 s | 0.26 s |
-| Warm-up (whole prompt, once) | 30 s (485 tokens) | ~73 s (507 tokens, estimate) | 0.1 s | 0.2 s |
+| Passed | 31/41 | 31/41 | 31/41 | 33/41 |
+| Passed without the command checks | 30 | 27 | 30 | 29 |
+| Turn commands (7) / out-of-range turns (3) | 7 / 2 | 5 / 2 | 7 / 2 | 5 / 2 |
+| Median per command | 3.2 s (read 1.0 + write 2.2) | 7.4 s (read 2.6 + write 4.6) | 0.11 s | 0.12 s |
+| Slowest command | 5.8 s | 15.2 s | 0.18 s | 0.26 s |
+| Warm-up (whole prompt, once) | 43 s (692 tokens) | ~100 s (estimate) | 0.1 s | 0.2 s |
 
-Per command the board reads a median of 10 new tokens (the rest is cached) and writes 16-17.
+Per command the board reads a median of 10-11 new tokens (the rest is cached) and
+writes 14-18. Both models miss "spin around 360 degrees" (they sweep instead of
+refusing). Llama also refuses two of the combined turn commands.
