@@ -26,6 +26,12 @@
 //       every YAW_NOTIFY_MS. gz is bias-corrected; cal_std is -1 until the
 //       bias has been measured. state: 0 = calibrating,
 //       1 = tracking, 2 = sensor not responding (yaw frozen, retrying).
+//   Bridge.notify("imu_motion", ax, ay, az, gx, gy, gxy_peak, adev_peak, servo_moving)
+//       every MOTION_NOTIFY_MS, for guard mode: accel in g and x/y gyro in deg/s
+//       (sensor axes, not bias-corrected), averaged over the window; gxy_peak =
+//       largest sqrt(gx^2 + gy^2) and adev_peak = largest | |accel| - 1 g | of any
+//       100 Hz sample in the window, so a short shake isn't lost between messages;
+//       servo_moving = 1 while the servo is being driven (moving or holding).
 //   Bridge.notify("i2c_scan", wire, wire1, imu_bus, imu_addr) every I2C_SCAN_MS.
 //       wire / wire1: addresses that ACKed, e.g. "0x3C 0x68" ("" = none).
 //       imu_bus: "Wire", "Wire1" or "" (IMU not found); imu_addr 0 if not found.
@@ -58,6 +64,8 @@ const uint32_t SAMPLE_US = 10000;              // 100 Hz
 const uint32_t CAL_MS = 2000;                  // gyro bias measurement at boot
 const float CAL_STILL_STD_DPS = 0.5f;          // above this, warn that it moved while calibrating
 const uint32_t YAW_NOTIFY_MS = 100;
+const uint32_t MOTION_NOTIFY_MS = 50;          // 20 Hz to Python for guard mode
+const float G_MS2 = 9.80665f;
 const uint32_t REINIT_PERIOD_MS = 500;
 const uint32_t SCROLL_STEP_MS = 80;            // one column per step
 const bool MATRIX_FLIP = false;                // true: rotate everything 180 degrees
@@ -335,6 +343,12 @@ double yawDeg = 0;
 float gzDps = 0;
 uint32_t lastNotifyMs = 0;
 
+// Guard-mode motion window (reset at every imu_motion notify)
+double mSumAx = 0, mSumAy = 0, mSumAz = 0, mSumGx = 0, mSumGy = 0;
+uint32_t mN = 0;
+float mGxyPeak = 0, mAdevPeak = 0;
+uint32_t lastMotionMs = 0;
+
 void status(const char *msg) {
   Monitor.print("# ");
   Monitor.println(msg);
@@ -413,9 +427,10 @@ bool initSensor() {
   return true;
 }
 
-// Z gyro in deg/s, sensor axes. getEvent() doesn't report I2C errors, so also
-// check that the sensor still ACKs and the data isn't a stuck-bus pattern.
-bool readGz(float &gz) {
+// One sample: Z gyro in deg/s (for yaw), and accel (g) and x/y gyro (deg/s) for
+// guard mode; sensor axes. getEvent() doesn't report I2C errors, so also check
+// that the sensor still ACKs and the data isn't a stuck-bus pattern.
+bool readImu(float &gz, float &ax, float &ay, float &az, float &gx, float &gy) {
   sensors_event_t a, g, temp;
   mpu.getEvent(&a, &g, &temp);
   imuWire->beginTransmission(mpuAddr);
@@ -423,7 +438,21 @@ bool readGz(float &gz) {
   if (g.gyro.x == g.gyro.y && g.gyro.y == g.gyro.z &&
       a.acceleration.x == a.acceleration.y && a.acceleration.y == a.acceleration.z) return false;
   gz = g.gyro.z * RAD_TO_DEG;
+  gx = g.gyro.x * RAD_TO_DEG;
+  gy = g.gyro.y * RAD_TO_DEG;
+  ax = a.acceleration.x / G_MS2;
+  ay = a.acceleration.y / G_MS2;
+  az = a.acceleration.z / G_MS2;
   return true;
+}
+
+void addMotion(float ax, float ay, float az, float gx, float gy) {
+  mSumAx += ax; mSumAy += ay; mSumAz += az; mSumGx += gx; mSumGy += gy;
+  mN++;
+  float gxy = sqrtf(gx * gx + gy * gy);
+  float adev = fabsf(sqrtf(ax * ax + ay * ay + az * az) - 1.0f);
+  if (gxy > mGxyPeak) mGxyPeak = gxy;
+  if (adev > mAdevPeak) mAdevPeak = adev;
 }
 
 void finishCalibration() {
@@ -463,13 +492,14 @@ void updateImu() {
     return;
   }
 
-  float gz;
-  if (!readGz(gz)) {
+  float gz, ax, ay, az, gx, gy;
+  if (!readImu(gz, ax, ay, az, gx, gy)) {
     sensorOk = false;
     lastReinitMs = millis() - REINIT_PERIOD_MS;
     status("MPU-6050 read failed, re-initializing");
     return;
   }
+  addMotion(ax, ay, az, gx, gy);
 
   if (!calibrated) {
     if (calN == 0) calStartMs = millis();
@@ -496,6 +526,18 @@ void notifyYaw() {
   lastNotifyMs = millis();
   int state = !sensorOk ? YAW_SENSOR_DOWN : (calibrated ? YAW_TRACKING : YAW_CALIBRATING);
   Bridge.notify("imu_yaw", (float)yawDeg, gzDps, biasDps, calStdDps, state);
+}
+
+void notifyMotion() {
+  if (millis() - lastMotionMs < MOTION_NOTIFY_MS) return;
+  lastMotionMs = millis();
+  if (mN == 0) return;                           // no samples (sensor down)
+  int moving = (servoMoving || servoHolding) ? 1 : 0;
+  Bridge.notify("imu_motion", (float)(mSumAx / mN), (float)(mSumAy / mN), (float)(mSumAz / mN),
+                (float)(mSumGx / mN), (float)(mSumGy / mN), mGxyPeak, mAdevPeak, moving);
+  mSumAx = mSumAy = mSumAz = mSumGx = mSumGy = 0;
+  mN = 0;
+  mGxyPeak = mAdevPeak = 0;
 }
 
 void setup() {
@@ -531,4 +573,5 @@ void loop() {
   updateScroll();
   updateServo();
   notifyYaw();
+  notifyMotion();
 }

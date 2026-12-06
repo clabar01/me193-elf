@@ -25,6 +25,7 @@ Skills:
     get_yaw()                    read the current yaw
     turn_to(angle)               turn the elf (servo) to angle, 0..180 (90 = centered)
     sweep()                      look around: 0 -> 180 -> back to 90
+    guard(mode)                  "on": alarm if someone picks the elf up; "off": stop
     reply(topic, text, include)  publish text to topic; include ["yaw"] appends
                                  the yaw ("My yaw is 12.3 deg"). All optional:
                                  topic defaults to DEFAULT_TOPIC, include to [],
@@ -32,6 +33,16 @@ Skills:
     refuse(reason)               anything the elf can't or shouldn't do
 A plan without a reply gets the default one at the end ("I am done", or the
 yaw if the plan read it), so the model never has to write it.
+
+SAFETY RULE: a command that contains an angle outside 0..180, or the phrase
+"spin around", is refused ("I can only look from 0 to 180") whatever plan the
+model made, before the plan is even looked at (unsafe_command()). A number is
+an angle if it has a degree unit (45 deg, 45 degrees, 45°) or if the command has
+a turning word (turn, rotate, face, spin, look, point, swivel, pivot, angle,
+heading). So "show 200 and turn to 90" is refused too: on purpose, it errs on the
+safe side. Numbers inside words or topics (ME193, room300) don't count. Numbers
+written as words ("three hundred") aren't caught here, but turn_to's range check
+below still refuses them.
 
 validate() runs before anything is executed. Anything wrong turns the whole
 plan into one refusal (never half-do a command):
@@ -63,6 +74,11 @@ MAX_STEPS = 4
 INCLUDES = ("yaw",)
 SERVO_MIN, SERVO_MAX = 0, 180
 RANGE_REASON = "I can only look from 0 to 180"
+GUARD_MODES = ("on", "off")
+TURN_WORDS_RE = re.compile(r"\b(turn|turns|turning|rotate|rotates|rotating|face|facing|spin|spins|spinning|"
+                           r"look|looking|point|pointing|swivel|pivot|angle|heading)\b", re.I)
+NUMBER_RE = re.compile(r"(?<![\w.])([-+\u2212]?\d+(?:\.\d+)?)\s*(°|deg\b|degs\b|degrees?\b)?", re.I)
+SPIN_AROUND_RE = re.compile(r"\bspin(?:s|ning)?\s+(?:all\s+the\s+way\s+)?around\b", re.I)
 TOPIC_RE = re.compile(r"^[A-Za-z0-9/_-]{1,100}$")
 
 SYSTEM_PROMPT = """You plan actions for a small desk elf. Output only a JSON list of steps.
@@ -71,6 +87,7 @@ matrix_text(text): show text on the LED matrix. Only when asked to say, show, wr
 get_yaw(): read the elf's heading (yaw).
 turn_to(angle): turn the elf to an angle from 0 to 180. 90 is straight ahead.
 sweep(): look around, from 0 to 180 and back to 90.
+guard(mode): "on" to guard the desk (alarm if someone picks the elf up), "off" to stop guarding.
 reply(topic,text,include): send a message. Give topic only if the user names one, text only if the user gives it. include ["yaw"] adds the yaw.
 refuse(reason): everything else, like weather, news, questions, driving, walking, buying, devices, math, nonsense.
 Do every part of the command, in order. The text is the user's words without the command verb. The elf says "I am done" by itself at the end."""
@@ -93,6 +110,7 @@ EXAMPLES = [
     ("turn to 45", '[{"skill":"turn_to","angle":45}]'),
     ("turn to 45, then show Yo", '[{"skill":"turn_to","angle":45},{"skill":"matrix_text","text":"Yo"}]'),
     ("look around", '[{"skill":"sweep"}]'),
+    ("guard the desk", '[{"skill":"guard","mode":"on"}]'),
     ("face 200 degrees", '[{"skill":"turn_to","angle":200}]'),     # validate() refuses it
     ("switch on the fan", '[{"skill":"refuse","reason":"I can\'t control devices"}]'),
     ("blorp zib", '[{"skill":"refuse","reason":"I don\'t understand"}]'),
@@ -102,11 +120,12 @@ EXAMPLES = [
 # no whitespace anywhere, keys in a fixed order, optional reply fields.
 PLAN_GRAMMAR = r"""
 root    ::= "[" step ("," step){0,%(more)d} "]"
-step    ::= show | yaw | turn | sweep | reply | refuse
+step    ::= show | yaw | turn | sweep | guard | reply | refuse
 show    ::= "{\"skill\":\"matrix_text\",\"text\":" text "}"
 yaw     ::= "{\"skill\":\"get_yaw\"}"
 turn    ::= "{\"skill\":\"turn_to\",\"angle\":" angle "}"
 sweep   ::= "{\"skill\":\"sweep\"}"
+guard   ::= "{\"skill\":\"guard\",\"mode\":\"" ("on" | "off") "\"}"
 angle   ::= "-"? [0-9]{1,4}
 reply   ::= "{\"skill\":\"reply\"" ("," "\"topic\":" topic)? ("," "\"text\":" text)? ("," "\"include\":[\"yaw\"]")? "}"
 refuse  ::= "{\"skill\":\"refuse\",\"reason\":" reason "}"
@@ -263,11 +282,29 @@ def _check_step(step):
     elif skill == "sweep":
         if args:
             return "sweep takes no arguments"
+    elif skill == "guard":
+        if set(args) != {"mode"} or args["mode"] not in GUARD_MODES:
+            return "guard takes mode on or off"
     elif skill == "refuse":
         if set(args) != {"reason"} or not isinstance(args["reason"], str):
             return "refuse takes only reason"
     else:
         return f"unknown skill {skill!r}"
+    return None
+
+
+def unsafe_command(command):
+    """The SAFETY RULE (module docstring): RANGE_REASON if the command contains an
+    angle outside 0..180 or "spin around", else None."""
+    if SPIN_AROUND_RE.search(command):
+        return RANGE_REASON
+    turning = bool(TURN_WORDS_RE.search(command))
+    for num, unit in NUMBER_RE.findall(command):
+        if not (unit or turning):
+            continue
+        value = float(num.replace("\u2212", "-"))
+        if not SERVO_MIN <= value <= SERVO_MAX:
+            return RANGE_REASON
     return None
 
 
@@ -278,8 +315,13 @@ def validate(raw, command=None):
     plan is {"steps": [...]} with either all real skills ending in a reply, or
     exactly one refuse step. Every reply has topic, text and include filled in.
     With the command, also checks that text comes from it and that a topic
-    other than the default was named in it (see the module docstring).
+    other than the default was named in it (see the module docstring), and
+    applies the SAFETY RULE first, whatever the model said.
     """
+    if command is not None:
+        unsafe = unsafe_command(command)
+        if unsafe:
+            return refusal(unsafe)
     try:
         plan = json.loads(raw) if isinstance(raw, str) else raw
     except ValueError:

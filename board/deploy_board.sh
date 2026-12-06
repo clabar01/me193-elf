@@ -4,7 +4,7 @@
 #   board/deploy_board.sh
 #   echo arduino@<board IP> > board/.board            # other network: see board/board_host.sh
 #
-# Copies app.yaml, python/ and sketch/. 'app start' fails while another app runs, so
+# Copies app.yaml, python/ (with sounds/) and sketch/. 'app start' fails while another app runs, so
 # the running app is stopped first. This never changes the board's default app; to
 # make the elf start at boot (done 2026-12-04):
 #   ssh $BOARD arduino-app-cli properties set default ~/ArduinoApps/me193_elf
@@ -27,6 +27,8 @@ echo "copying board/app.yaml, python/, sketch/ to $BOARD:$APP/"
 ssh "$BOARD" "mkdir -p $APP/python $APP/sketch"
 scp -q board/app.yaml "$BOARD:$APP/"
 scp -q board/python/*.py board/python/requirements.txt "$BOARD:$APP/python/"
+ssh "$BOARD" "mkdir -p $APP/python/sounds"
+scp -q board/python/sounds/*.wav "$BOARD:$APP/python/sounds/"
 scp -q board/sketch/sketch.ino board/sketch/sketch.yaml "$BOARD:$APP/sketch/"
 
 # Stop whatever app is running (including an old me193_elf), but never touch the default setting.

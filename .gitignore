@@ -11,3 +11,6 @@ __pycache__/
 
 # Board SSH target for this network (see board/board_host.sh)
 board/.board
+
+# Board app runtime data (naughty_count etc.)
+board/data/

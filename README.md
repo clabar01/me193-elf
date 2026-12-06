@@ -70,6 +70,7 @@ both import it.
   - `get_yaw()` reads the yaw.
   - `turn_to(angle)` turns the elf on its servo, 0 to 180 (90 is straight ahead).
   - `sweep()` looks around: 0, then 180, then back to 90.
+  - `guard(mode)` turns guard mode `on` or `off` (below).
   - `reply(topic, text, include)` publishes; `include: ["yaw"]` appends the yaw (the
     validator puts a `get_yaw` before it if the model left that out).
   - `refuse(reason)` publishes "Sorry, <reason>".
@@ -85,9 +86,19 @@ both import it.
     sends words it made up.
   - **Only named topics:** a reply goes elsewhere only to a topic the command names
     (`topic fred`), and every named topic must be valid and actually get a reply.
+- **Safety rule:** a command that contains an angle outside 0 to 180, or the phrase
+  "spin around", is refused ("I can only look from 0 to 180") whatever plan the model
+  made. The validator checks the command itself first, so a model that gets it wrong can't
+  turn the elf. A number counts as an angle if it has a degree unit (`45 deg`, `45 degrees`,
+  `45°`) or the command has a turning word (turn, rotate, face, spin, look, point,
+  swivel, pivot, angle, heading). That errs on the safe side: "show 200 and turn to 90"
+  is refused too. Numbers inside words and topics (`ME193`) don't count. Numbers written
+  as words ("three hundred") get past this check, but `turn_to`'s own 0..180 check still
+  refuses them.
 - **Fast paths (no LLM):** exactly `/status`; `stop` cancels the running plan, drops
-  queued commands, clears the matrix and stops the servo where it is; `/servo_test`
-  runs the servo vs. yaw test below.
+  queued commands, clears the matrix and stops the servo where it is; `disarm` turns
+  guard mode off at once; `/servo_test` runs the servo vs. yaw test below; `/record` and
+  `/sweep` are for recording guard data.
 - **Topic `plan`:** every LLM command publishes `{"command", "raw", "plan", "timing"}`.
   `timing` splits the time into `prompt_ms` (reading the prompt), `predict_ms`
   (writing the plan) and `overhead_ms`, with token counts. The app log has the same split.
@@ -119,14 +130,64 @@ The elf turns 90, 0, 90, 180, 90; at each stop it settles 1.5 s, averages the ya
 (gain near +1 or -1 means the IMU follows the servo) and writes the error per step.
 It warns if the IMU barely turned, which means the elf isn't on the horn.
 
+First run (`results/servo_yaw.csv`, IMU on the disc on the horn): 0° measured -85.6°
+and 180° measured +83.4° (commanded -90 and +90 from center): gain 0.94, so the
+disc turns about 6% less than commanded (or the gyro under-reads). Back at 90 it was
+within 1.8° each time.
+
+### Guard mode
+
+The MPU-6050 sits on a disc on the servo horn. Armed ("guard the desk", or any
+`guard(on)` plan), the elf watches for being picked up, tilted or shaken:
+
+- **Data:** besides the yaw, the sketch sends Python the accel x/y/z (g) and the x/y
+  gyro (deg/s) at 20 Hz (`imu_motion`). Each message is a 50 ms average plus the peak
+  x/y rotation and the peak distance of |accel| from 1 g over its five 100 Hz samples,
+  so a short shake isn't lost between messages. It also says whether the servo is
+  being driven.
+- **Servo turning is not an alarm:** turning about the vertical axis doesn't change
+  which way gravity points for the sensor, but starting and stopping wobbles the disc.
+  So `guard.py` ignores everything while the servo moves and for 0.5 s after.
+- **Triggers** (any one): tilt more than 20° from where it was when armed; |accel|
+  more than `ADEV_G` from 1 g; x/y rotation faster than `GXY_DPS`. The thresholds are
+  set from recorded data (below).
+- **Alarm:** "PUT ME DOWN" scrolls on the matrix, the JBL plays a siren and
+  "Hey! Put me down!" (`board/python/sounds/alarm.wav`, made by `tools/make_sounds.py`),
+  and a timestamped alert goes to `ME193/q/ceci/alert`:
+  `{"event": "triggered", "reason": "tilted 34 deg", "naughty_count": 3, "audio": ..., "ts", "time"}`.
+  Both repeat until `disarm` (or "guard off"), or until the elf has been back in place
+  and still for 5 s (a `cleared` alert). Then it stays armed.
+- **Speaker:** played with `pw-play` through the board's PipeWire, the same way as the
+  finger lock, which also paired the JBL and keeps it connected (`board/speaker/` there).
+  If no Bluetooth speaker is connected, the alarm skips the sound. The alert's `audio`
+  field says so, and so does a reply when guard turns on.
+- **`naughty_count`:** every trigger, in `/status`, kept in `data/guard.json` on the
+  board across restarts.
+- `stop` doesn't touch guard mode, and the alarm scrolls over whatever a plan is showing.
+
+Setting the thresholds (appends to `results/guard_motion.csv`, the data for the writeup):
+
+```bash
+python tools/guard_record.py still  --seconds 10          # hands off
+python tools/guard_record.py sweep  --seconds 12 --sweep  # the elf sweeps by itself
+python tools/guard_record.py pickup --seconds 20          # pick it up and put it down, ~3 times
+python tools/guard_record.py shake  --seconds 15          # shake it, a few times
+python tools/guard_thresholds.py --md results/guard_thresholds.md
+```
+
+`guard_thresholds.py` computes what the guard would see for every take, and puts each
+threshold half-way (on a log scale) between the largest normal value (still, sweep)
+and the smallest value from the kind of event it separates best. It then checks that
+every pickup and shake take would be caught.
+
 ### Speed on the board
 
 AirFour reads 16 tok/s and writes 10.4 tok/s with Qwen 0.5B (Llama 1B: 6.9 and 3.9), so:
 
-- **Static prompt:** the system prompt plus 15 example turns is 692 tokens with Qwen's
-  template (about 700 with Llama's). It never changes and the command comes last, so
+- **Static prompt:** the system prompt plus 16 example turns is about 745 tokens with
+  Qwen's template and 753 with Llama's (692 before guard mode). It never changes and the command comes last, so
   `cache_prompt` means each command reads only its own ~11 tokens. That's well over the
-  ~400 target: the servo skills needed 5 more examples, and a 418-token version (before
+  ~400 target: the servo skills needed 5 more examples and guard mode 1, and a 418-token version (before
   the servo) already scored worse and broke Fred's pattern on Llama. The extra length
   costs only at warm-up. No live state goes in the prompt; `get_yaw` reads the yaw when
   the plan runs. Qwen is sensitive to the examples: reordering them moves its score by
@@ -150,6 +211,7 @@ address, and it can't be reached from Wi-Fi. Set `ELF_LLM_URL` to override.
 
 ```bash
 python tests/test_planner.py                  # validator, offline
+python tests/test_guard.py                    # guard logic and speaker lookup, offline
 llama-server -m models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 8081 -np 1 &
 python tools/run_tests.py --label qwen2.5-0.5b --board-rates 16,10.4
 python tools/run_tests.py --label llama3.2-1b  --board-rates 6.9,3.9   # after restarting with Llama
@@ -159,10 +221,14 @@ ssh -f -N -L 18081:172.17.0.1:8081 $BOARD
 python tools/run_tests.py --url http://127.0.0.1:18081 --label board-qwen2.5-0.5b
 ```
 
-`tests/commands.yaml` has 41 commands with the plans they should produce (easy,
-multi-step, yaw, out-of-scope, nonsense, too long, bad topic, turn, out-of-range turn). `run_tests.py` writes
+`tests/commands.yaml` has 44 commands with the plans they should produce (easy,
+multi-step, yaw, out-of-scope, nonsense, too long, bad topic, turn, out-of-range turn, guard). `run_tests.py` writes
 `results/<label>.csv` with pass/fail, why, the read/write time split and token counts,
 plus a board-time estimate when you give `--board-rates`.
+
+**Held-out set:** `tests/heldout.yaml` has 12 commands that Ceci wrote without looking at
+the suite. It was committed before any later prompt change. Nothing is ever tuned
+against it: it runs once, on the board with Qwen, and its score is reported separately.
 
 ### Results (41 commands, `results/*.csv`)
 

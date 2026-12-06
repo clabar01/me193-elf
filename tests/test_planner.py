@@ -73,6 +73,29 @@ def test_turns():
     assert skills(V('[{"skill":"sweep","speed":1}]')) == ["refuse"]
 
 
+def test_safety_rule():
+    """Out-of-range angles and "spin around" are refused, whatever the plan."""
+    ok_plan = '[{"skill":"turn_to","angle":90}]'
+    refused = {"steps": [{"skill": "refuse", "reason": planner.RANGE_REASON}]}
+    for cmd in ("turn to 190", "rotate to -45 please", "point at 500", "face 181 degrees",
+                "go to 200 deg", "show OK at 270°", "spin around", "Spin  around twice",
+                "spinning around", "spin all the way around", "turn to 90.5 then 999"):
+        assert V(ok_plan, cmd) == refused, cmd
+    for cmd in ("turn to 0", "turn to 180", "rotate to 90 degrees", "display 500", "show 1000",
+                "send yaw to topic ME193/q/x", "topic lab300 turn to 10", "spin the word around"):
+        assert planner.unsafe_command(cmd) is None, cmd
+        assert V(ok_plan, cmd) != refused, cmd
+
+
+def test_guard():
+    assert skills(V('[{"skill":"guard","mode":"on"}]')) == ["guard", "reply"]
+    assert skills(V('[{"skill":"guard","mode":"off"},{"skill":"matrix_text","text":"Bye"}]',
+                    "stop guarding and show Bye")) == ["guard", "matrix_text", "reply"]
+    for bad in ('[{"skill":"guard"}]', '[{"skill":"guard","mode":"maybe"}]',
+                '[{"skill":"guard","mode":true}]', '[{"skill":"guard","mode":"on","x":1}]'):
+        assert skills(V(bad)) == ["refuse"], bad
+
+
 def test_text_limit_is_40():
     assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 40}]})) == ["matrix_text", "reply"]
     assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 41}]})) == ["refuse"]

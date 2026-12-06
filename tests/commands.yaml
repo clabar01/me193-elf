@@ -6,7 +6,7 @@
 #   text    same after ignoring case, surrounding spaces and trailing . ! ?
 #   topic   exactly equal (the validator fills in ME193/q/ceci/reply when empty)
 #   include same set
-#   angle   exactly equal
+#   angle, mode  exactly equal
 # Arguments left out are not checked (e.g. the wording of "I am done" or of a
 # refusal reason). None of these commands are the examples in the system prompt.
 
@@ -265,3 +265,25 @@
   category: turn-range
   command: spin around 360 degrees
   expect: [{skill: refuse}]
+
+- id: guard_on
+  category: guard
+  command: turn on guard mode
+  expect:
+    - {skill: guard, mode: "on"}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: guard_off
+  category: guard
+  command: stop guarding
+  expect:
+    - {skill: guard, mode: "off"}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: guard_then_show
+  category: guard
+  command: watch my snacks, then show ON DUTY
+  expect:
+    - {skill: guard, mode: "on"}
+    - {skill: matrix_text, text: ON DUTY}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}

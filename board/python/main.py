@@ -8,6 +8,10 @@ client ID per run, topics under ME193/q/ceci:
                          "timing"} (raw = model output, plan = after validation,
                          timing = planner.ask_llm's info: prompt_ms (reading),
                          predict_ms (writing), overhead_ms, token counts)
+    alert   elf -> Mac   guard mode, JSON: {"event": "armed" | "triggered" |
+                         "cleared" | "disarmed", "reason", "naughty_count",
+                         "audio", "ts" (Unix), "time" (ISO 8601 with time zone)}
+    imu_record elf -> Mac  rows for tools/guard_record.py (see "/record")
     status  elf -> Mac   JSON (below). Retained heartbeat every HEARTBEAT_S, and
                          the answer to "/status". The Last Will is the plain
                          string "offline" (retained), also published on a clean stop.
@@ -24,6 +28,14 @@ Fast paths (answered at once, never sent to the LLM):
                            to servo_test: {"step", "commanded_deg", "commanded_change_deg",
                            "yaw_change_deg", "yaw_std_deg", "ts"} (changes are from
                            the first 90). tools/servo_yaw_test.py saves them as CSV.
+    "disarm" (any case)  -> guard off at once, alarm stopped (the LLM's guard(off)
+                           does the same, slower)
+    exactly "/record <label> <seconds>" -> record the sketch's imu_motion messages for
+                           1..60 s (label: letters, digits, _ -) and publish them to
+                           imu_record: {"label", "cols", "rows"} chunks, then
+                           {"done": true, "label", "n"}. Runs beside any plan, so
+                           "/sweep" can run during a recording.
+    exactly "/sweep"     -> (queued, no LLM) the sweep skill, for recording a normal sweep
 Everything else goes, one command at a time, to llama-server (ELF_LLM_URL,
 /completion with a JSON schema, temperature 0, cache_prompt) for a plan
 (planner.py), which is validated and then executed step by step:
@@ -31,6 +43,7 @@ Everything else goes, one command at a time, to llama-server (ELF_LLM_URL,
     get_yaw()           read the yaw for later steps
     turn_to(angle)      turn the servo (and the elf), wait until it gets there
     sweep()             turn to 0, then 180, then back to 90
+    guard(mode)         "on": arm guard mode (below); "off": disarm
     reply(topic, text, include)  publish text (+ " <yaw> deg" for include ["yaw"])
     refuse(reason)      publish "Sorry, <reason>" to reply
 If llama-server can't be reached the elf replies "Sorry, my brain is offline".
@@ -52,6 +65,8 @@ Status JSON:
      "i2c": {"wire": ["0x68", ...], "wire1": [...]} (null until the sketch's first scan),
      "imu_bus": "Wire" | "Wire1" | null, "imu_addr": "0x68" | null,
      "servo_deg": <last angle the servo reached, 90 after boot>,
+     "naughty_count": <guard triggers, ever>,
+     "guard": {"armed", "alarming", "last": {"tilt_deg", "gxy_peak_dps", "adev_peak_g"}},
      "llm": {"url": ..., "ok": <last call worked, null before the first>,
              "warm": <system prompt cached>, "last_ms": ..., "last_timing": {...}},
      "client_id": ..., "ts": <board Unix time>}
@@ -60,6 +75,17 @@ Wire1 = Qwiic connector. The sketch rescans every 5 s while the IMU is missing
 and uses the IMU on whichever bus it is found.
 last_command is the last command before the one being answered, so "/status"
 shows what was sent before it.
+
+Guard mode (guard.py has the rules and thresholds): armed, and with the servo
+not moving (and SETTLE_S after it stops), picking up, tilting or shaking the elf
+triggers the alarm: "PUT ME DOWN" scrolls on the matrix again and again, the
+speaker plays sounds/alarm.wav ("Hey! Put me down!") again and again (speaker.py;
+skipped if no Bluetooth speaker is connected, which the alert and the guard-on
+reply say), and a "triggered" alert is published. It goes on until "disarm" or
+guard(off), or until the elf is set back down and still for 5 s ("cleared"
+alert); then it stays armed. Every trigger counts in naughty_count, which is in
+/status and kept in data/guard.json across restarts. "stop" doesn't touch guard
+mode. The alarm scrolls over whatever a plan is showing.
 
 Yaw comes from the sketch (Bridge.notify "imu_yaw" every 100 ms): the MCU
 integrates the MPU-6050's Z gyro at 100 Hz, minus a bias it measured over the
@@ -75,15 +101,20 @@ Environment (board and laptop):
 import json
 import os
 import queue
+import re
 import socket
 import threading
 import time
 import uuid
+from datetime import datetime
+from pathlib import Path
 
 import paho.mqtt.client as mqtt
 from arduino.app_utils import App, Bridge, Logger
 
+import guard
 import planner
+from speaker import Speaker
 
 logger = Logger("me193_elf")
 
@@ -94,6 +125,8 @@ REPLY_TOPIC = f"{TOPIC_PREFIX}/reply"
 STATUS_TOPIC = f"{TOPIC_PREFIX}/status"
 PLAN_TOPIC = f"{TOPIC_PREFIX}/plan"
 SERVO_TEST_TOPIC = f"{TOPIC_PREFIX}/servo_test"
+ALERT_TOPIC = f"{TOPIC_PREFIX}/alert"
+IMU_RECORD_TOPIC = f"{TOPIC_PREFIX}/imu_record"
 planner.DEFAULT_TOPIC = REPLY_TOPIC     # same on the board; follows ELF_TOPIC_PREFIX in tests
 LLM_URL = os.environ.get("ELF_LLM_URL", "http://172.17.0.1:8081")
 LLM_TIMEOUT_S = 120.0
@@ -104,6 +137,11 @@ SCROLL_STEP_S = 0.08        # must match SCROLL_STEP_MS in the sketch
 SERVO_DEG_PER_S = 90        # must match SERVO_DEG_PER_S in the sketch
 SERVO_SETTLE_S = 1.5        # servo test: wait after arriving before measuring
 SERVO_AVG_S = 0.5           # servo test: average the yaw over this long
+ALARM_TEXT = "PUT ME DOWN"
+ALARM_REPEAT_S = (13 + 6 * len(ALARM_TEXT)) * SCROLL_STEP_S + 0.5   # one scroll, then again
+GUARD_FILE = Path(__file__).resolve().parent.parent / "data" / "guard.json"
+RECORD_RE = re.compile(r"^/record ([A-Za-z0-9_-]{1,30}) (\d{1,2})$")
+RECORD_COLS = ["t", "ax", "ay", "az", "gx", "gy", "gxy_peak", "adev_peak", "moving"]
 CLIENT_ID = f"me193-elf-{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
 
 START = time.monotonic()
@@ -132,6 +170,28 @@ elf = {
 mqtt_up = threading.Event()
 
 
+def load_count():
+    try:
+        return int(json.loads(GUARD_FILE.read_text())["naughty_count"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+def save_count(n):
+    try:
+        GUARD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        GUARD_FILE.write_text(json.dumps({"naughty_count": n}) + "\n")
+    except OSError as e:
+        logger.warning(f"can't save naughty_count: {e}")
+
+
+guardian = guard.Guard(count=load_count())      # used under `lock`
+alarm_stop = threading.Event()
+alarm_stop.set()                                # set = no alarm running
+speaker = Speaker(log=logger.warning)
+recording = {"label": None, "end": 0.0, "t0": 0.0, "rows": []}   # used under `lock`
+
+
 def wrap180(deg):
     return (deg + 180.0) % 360.0 - 180.0
 
@@ -139,6 +199,8 @@ def wrap180(deg):
 def status_dict(kind):
     with lock:
         s = dict(elf)
+        g = {"count": guardian.count, "armed": guardian.armed, "alarming": guardian.alarming,
+             "last": dict(guardian.last) or None}
     fresh = time.monotonic() - s["yaw_at"] < YAW_STALE_S
     if s["activity"]:
         state = s["activity"]
@@ -162,6 +224,8 @@ def status_dict(kind):
         "imu_bus": s["imu_bus"],
         "imu_addr": s["imu_addr"],
         "servo_deg": s["servo"],
+        "naughty_count": g["count"],
+        "guard": {"armed": g["armed"], "alarming": g["alarming"], "last": g["last"]},
         "llm": {"url": LLM_URL, "ok": s["llm_ok"], "warm": s["llm_warm"],
                 "last_ms": s["llm_ms"], "last_timing": s["llm_timing"]},
         "client_id": CLIENT_ID,
@@ -176,6 +240,23 @@ def imu_yaw(yaw, gz, bias, cal_std, state):
         measured = cal_std >= 0         # the sketch sends -1 until it has measured the bias
         elf.update(yaw=float(yaw), imu_state=int(state), bias=float(bias) if measured else None,
                    cal_std=float(cal_std) if measured else None, yaw_at=time.monotonic())
+
+
+def imu_motion(ax, ay, az, gx, gy, gxy_peak, adev_peak, moving):
+    """20 Hz from the sketch: feed guard mode and any recording. Runs on the Bridge
+    thread, so it never calls Bridge itself (the alarm runs on its own thread)."""
+    t = time.monotonic()
+    with lock:
+        event = guardian.feed(t, float(ax), float(ay), float(az), float(gxy_peak), float(adev_peak), int(moving))
+        count = guardian.count
+        if recording["label"] and t < recording["end"]:
+            recording["rows"].append([round(t - recording["t0"], 3)] + [round(float(v), 4) for v in
+                                     (ax, ay, az, gx, gy, gxy_peak, adev_peak)] + [int(moving)])
+    if event and event[0] == "trigger":
+        save_count(count)
+        start_alarm(event[1])
+    elif event and event[0] == "clear":
+        end_alarm("set down and still for 5 s", "cleared")
 
 
 def i2c_scan(wire, wire1, imu_bus, imu_addr):
@@ -197,6 +278,87 @@ def on_servo_done(angle):
 
 def elf_status(text):
     logger.info(f"sketch: {text}")
+
+
+# ---------- guard mode ----------
+
+def publish_alert(event, reason, audio=None):
+    with lock:
+        count = guardian.count
+    msg = {"event": event, "reason": reason, "naughty_count": count, "audio": audio,
+           "ts": round(time.time(), 3), "time": datetime.now().astimezone().isoformat(timespec="seconds")}
+    client.publish(ALERT_TOPIC, json.dumps(msg), qos=1)
+    logger.info(f"guard {event}: {reason} (naughty_count {count}, audio {audio})")
+
+
+def audio_note(found):
+    return f"playing on {found['name']}" if found["connected"] else f"skipped: {found['error']}"
+
+
+def start_alarm(reason):
+    if not alarm_stop.is_set():
+        return                                  # already alarming
+    alarm_stop.clear()
+    threading.Thread(target=alarm_loop, args=(reason,), daemon=True, name="alarm").start()
+
+
+def alarm_loop(reason):
+    """Scroll PUT ME DOWN and play the alarm, over and over, until alarm_stop.
+    (Its own thread: asking PipeWire for the speaker can take a moment.)"""
+    publish_alert("triggered", reason, audio_note(speaker.find(fresh=True)))
+    while not alarm_stop.is_set():
+        try:
+            Bridge.call("scroll_text", ALARM_TEXT)
+        except Exception as e:
+            logger.warning(f"alarm scroll failed: {e}")
+        speaker.play("alarm.wav")               # skipped (and said in the alert) if no speaker
+        alarm_stop.wait(ALARM_REPEAT_S)
+    try:
+        Bridge.call("matrix_clear")
+    except Exception as e:
+        logger.warning(f"matrix_clear failed: {e}")
+
+
+def end_alarm(reason, event):
+    """Stop the alarm (if any) and publish the event."""
+    was = not alarm_stop.is_set()
+    alarm_stop.set()
+    if was or event == "disarmed":
+        publish_alert(event, reason)
+
+
+def guard_on():
+    with lock:
+        guardian.arm()
+    found = speaker.find(fresh=True)
+    publish_alert("armed", "guard on", audio_note(found))
+    if not found["connected"]:
+        client.publish(REPLY_TOPIC, f"Guard on, but no sound: {found['error']}", qos=1)
+
+
+def guard_off(reason):
+    with lock:
+        guardian.disarm()
+    end_alarm(reason, "disarmed")
+
+
+def record(label, seconds):
+    """Record imu_motion for `seconds`, then publish the rows to IMU_RECORD_TOPIC."""
+    t0 = time.monotonic()
+    with lock:
+        if recording["label"] and time.monotonic() < recording["end"]:
+            client.publish(IMU_RECORD_TOPIC, json.dumps({"error": "already recording"}), qos=1)
+            return
+        recording.update(label=label, t0=t0, end=t0 + seconds, rows=[])
+    logger.info(f"recording {label!r} for {seconds} s")
+    time.sleep(seconds + 0.2)
+    with lock:
+        rows, recording["label"] = recording["rows"], None
+    for i in range(0, len(rows), 200):
+        client.publish(IMU_RECORD_TOPIC, json.dumps({"label": label, "cols": RECORD_COLS,
+                                                     "rows": rows[i:i + 200]}), qos=1)
+    client.publish(IMU_RECORD_TOPIC, json.dumps({"done": True, "label": label, "n": len(rows)}), qos=1)
+    logger.info(f"recorded {label!r}: {len(rows)} rows")
 
 
 # ---------- MQTT ----------
@@ -226,9 +388,18 @@ def on_message(client, userdata, msg):
         if text == "/status":                       # fast path, even while a plan runs
             publish_status("status")
             logger.info("answered /status")
-        elif text == "/servo_test":
+        elif text in ("/servo_test", "/sweep"):
             commands.put(text)                      # runs in the worker, after any plan
             return
+        elif text.rstrip(".!").strip().lower() == "disarm":
+            guard_off("disarm")
+            client.publish(REPLY_TOPIC, "disarmed", qos=1)
+        elif RECORD_RE.match(text):
+            label, seconds = RECORD_RE.match(text).groups()
+            if not 1 <= int(seconds) <= 60:
+                client.publish(IMU_RECORD_TOPIC, json.dumps({"error": "seconds must be 1..60"}), qos=1)
+            else:
+                threading.Thread(target=record, args=(label, int(seconds)), daemon=True).start()
         elif text.rstrip(".!").strip().lower() == "stop":
             stop()
         else:
@@ -343,6 +514,12 @@ def servo_test(epoch):
     client.publish(SERVO_TEST_TOPIC, json.dumps({"done": True}), qos=1)
 
 
+def sweep(epoch):
+    for angle in (0, 180, 90):
+        if not turn(angle, epoch):
+            return
+
+
 def current_yaw():
     s = status_dict("yaw")
     return s["yaw_deg"]
@@ -363,9 +540,9 @@ def run_plan(plan, epoch):
         elif skill == "turn_to":
             turn(step["angle"], epoch)
         elif skill == "sweep":
-            for angle in (0, 180, 90):
-                if not turn(angle, epoch):
-                    break
+            sweep(epoch)
+        elif skill == "guard":
+            guard_on() if step["mode"] == "on" else guard_off("guard off")
         elif skill == "reply":
             text = step["text"]
             if "yaw" in step["include"]:
@@ -429,10 +606,10 @@ def worker():
     while True:
         text = commands.get()
         try:
-            if text == "/servo_test":
+            if text in ("/servo_test", "/sweep"):
                 with lock:
                     elf["activity"] = "busy"
-                servo_test(cancel_epoch[0])
+                (servo_test if text == "/servo_test" else sweep)(cancel_epoch[0])
             else:
                 handle(text)
         except Exception as e:      # one bad command must not stop the elf
@@ -453,6 +630,7 @@ def heartbeat_loop():
 
 
 Bridge.provide("imu_yaw", imu_yaw)
+Bridge.provide("imu_motion", imu_motion)
 Bridge.provide("scroll_done", on_scroll_done)
 Bridge.provide("servo_done", on_servo_done)
 Bridge.provide("i2c_scan", i2c_scan)
@@ -466,6 +644,7 @@ logger.info(f"me193_elf started; commands on {CMD_TOPIC}, LLM at {LLM_URL}")
 try:
     App.run(user_loop=heartbeat_loop)
 finally:
+    alarm_stop.set()
     # A clean stop doesn't trigger the will, so say offline ourselves.
     if mqtt_up.is_set():
         client.publish(STATUS_TOPIC, "offline", qos=1, retain=True).wait_for_publish(2)
