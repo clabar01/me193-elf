@@ -7,7 +7,7 @@ angle with the yaw the MPU-6050 measured. Writes a CSV for the writeup.
 Sends "/servo_test" to the elf (a fast path: no LLM). The elf turns to 90, 0,
 90, 180 and back to 90 at its slow servo speed; at each stop it waits 1.5 s,
 averages the yaw for 0.5 s and publishes a row on ME193/q/ceci/servo_test.
-Changes are measured from the first 90. Takes about 25 s.
+Changes are measured from the first 90. Takes about 15 s.
 
 The yaw has a sign (CCW positive looking down on the board) and the servo has
 its own direction, so the yaw change may be the negative of the commanded
@@ -65,7 +65,7 @@ def main():
     if not subscribed.wait(10):
         sys.exit("could not connect/subscribe")
     client.publish(f"{args.prefix}/cmd", "/servo_test", qos=1).wait_for_publish(5)
-    print("sent /servo_test; the elf is turning (about 25 s)...")
+    print("sent /servo_test; the elf is turning (about 15 s)...")
     finished = done.wait(args.timeout)
     client.loop_stop()
     client.disconnect()

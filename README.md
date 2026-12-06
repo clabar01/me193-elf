@@ -104,14 +104,14 @@ stays on the header I2C pins). The sketch drives it with the `Servo` library:
   next move re-attaches it at the same angle. This core makes the servo pulses in
   software and they jitter when the board is busy, so a held servo quivers; idle, it
   can't, and its buzz can't disturb the yaw. `servo_done` means "arrived and released".
-- **Slow:** 1° every 33 ms (30°/s), so the elf doesn't wobble; 0 to 180 takes 6 s.
+- **Smooth:** 3° every 33 ms (90°/s), so the elf doesn't wobble; 0 to 180 takes 2 s.
   The sketch tells Python when it arrives (`servo_done`), and the plan waits for that.
 - **Clamped** to 0..180 in the sketch too, whatever Python sends.
 
 Commanded angle vs. measured yaw, for the writeup:
 
 ```bash
-python tools/servo_yaw_test.py                # -> results/servo_yaw.csv, about 25 s
+python tools/servo_yaw_test.py                # -> results/servo_yaw.csv, about 15 s
 ```
 
 The elf turns 90, 0, 90, 180, 90; at each stop it settles 1.5 s, averages the yaw for

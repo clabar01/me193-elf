@@ -2,7 +2,7 @@
 // matrix and turn the elf with a micro servo when Python asks.
 //
 // Servo: signal D9, power 5V, ground GND. It spins the whole elf, so it moves
-// slowly (SERVO_DEG_PER_S, 1 degree at a time) to keep the elf from wobbling.
+// at SERVO_DEG_PER_S in SERVO_STEP_DEG steps, smooth enough to keep the elf from wobbling.
 // At boot it goes to 90 (centered) BEFORE the gyro bias is measured, so the
 // centering move can't spoil the bias. Angles are clamped to 0..180.
 // The servo is only driven while it moves: SERVO_HOLD_MS after it arrives it is
@@ -63,7 +63,8 @@ const uint32_t SCROLL_STEP_MS = 80;            // one column per step
 const bool MATRIX_FLIP = false;                // true: rotate everything 180 degrees
 const int SERVO_PIN = 9;
 const int SERVO_HOME = 90;                     // centered: attach the horn here
-const int SERVO_DEG_PER_S = 30;                // slow, so the elf doesn't wobble (0->180 takes 6 s)
+const int SERVO_DEG_PER_S = 90;                // 0->180 takes 2 s
+const int SERVO_STEP_DEG = 3;                  // degrees per step: one step every 33 ms
 const uint32_t SERVO_HOLD_MS = 300;            // keep driving this long after arriving, then detach
 const int SERVO_BOOT_BURSTS = 16;              // boot soft start: bursts of 1-4 pulses...
 const uint32_t SERVO_BOOT_REST_MS = 100;       // ...with this rest between them
@@ -225,7 +226,7 @@ void updateScroll() {
 
 // ---------- Servo ----------
 // servo_to / servo_stop run on the Bridge thread, so they only set the target;
-// loop() moves one degree every 1000 / SERVO_DEG_PER_S ms, holds SERVO_HOLD_MS
+// loop() moves SERVO_STEP_DEG every 1000 * SERVO_STEP_DEG / SERVO_DEG_PER_S ms, holds SERVO_HOLD_MS
 // at the target, then releases the servo and reports servo_done.
 Servo elfServo;
 int servoPos = SERVO_HOME;                     // where the servo was last written
@@ -287,7 +288,7 @@ void servo_stop() {
 
 void updateServo() {
   if (servoMoving) {
-    if (millis() - lastServoStepMs < 1000 / SERVO_DEG_PER_S) return;
+    if (millis() - lastServoStepMs < 1000 * SERVO_STEP_DEG / SERVO_DEG_PER_S) return;
     lastServoStepMs = millis();
     int target = servoTarget;
     if (servoPos == target) {
@@ -302,7 +303,8 @@ void updateServo() {
     }
     servoHolding = false;
     if (!elfServo.attached()) servoAttach(servoPos);   // pick up where it was left
-    servoPos += (target > servoPos) ? 1 : -1;
+    int step = constrain(target - servoPos, -SERVO_STEP_DEG, SERVO_STEP_DEG);   // last step may be shorter
+    servoPos += step;
     elfServo.write(servoPos);
     return;
   }
