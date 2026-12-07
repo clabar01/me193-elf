@@ -35,6 +35,10 @@ Fast paths (answered at once, never sent to the LLM):
                            and snapshots/snapshot-<time>.jpg, last 20 kept; see
                            vision.save_snapshot). Never sent over MQTT: the reply
                            is text (file name, people, x -> angle).
+    "/servo_raw <0..180>" -> (queued like /servo_test, no LLM) debug: write the angle
+                           to the servo in ONE jump (no easing, no steps), held
+                           1 s, then released; reply when done. Tells ticking from
+                           the stepping apart from ticking in the pulse signal.
     exactly "/view on", "/view off" -> start / stop the live debug view: a web page
                            on the board (view.py, port 7000, local network only)
                            with the camera feed at ~VIEW_FPS and the boxes, x,
@@ -206,6 +210,7 @@ FOLLOW_SETTLE_S = 0.15      # after servo_done (sent 0.3 s after it arrives): be
 VIEW_FPS = 3                # live view frames per second (each is a YOLO frame)
 VIEW_PORT = liveview.PORT   # app.yaml publishes it
 FOLLOW_DROP_FRAMES = 4      # after a turn, frames thrown away (taken while it moved)
+SERVO_RAW_RE = re.compile(r"^/servo_raw (\d{1,3})$")
 RECORD_RE = re.compile(r"^/record ([A-Za-z0-9_-]{1,30}) (\d{1,2})$")
 RECORD_COLS = ["t", "ax", "ay", "az", "gx", "gy", "gxy_peak", "adev_peak", "moving"]
 CLIENT_ID = f"me193-elf-{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
@@ -480,7 +485,7 @@ def on_message(client, userdata, msg):
         if text == "/status":                       # fast path, even while a plan runs
             publish_status("status")
             logger.info("answered /status")
-        elif text in ("/servo_test", "/sweep", "/look", "/snapshot"):
+        elif text in ("/servo_test", "/sweep", "/look", "/snapshot") or SERVO_RAW_RE.match(text):
             commands.put(text)                      # runs in the worker, after any plan
             return
         elif exact in GUARD_OFF_WORDS:              # safety-critical: never the LLM
@@ -736,6 +741,29 @@ def people_text(res):
     return res["summary"]
 
 
+def servo_raw(angle):
+    """Debug: one jump to angle, no easing or steps (sketch servo_raw), then reply."""
+    if not 0 <= angle <= 180:
+        client.publish(REPLY_TOPIC, "servo_raw: angle must be 0..180", qos=1)
+        return
+    with lock:
+        start = elf["servo"]
+    servo_done.clear()
+    t = time.monotonic()
+    try:
+        Bridge.call("servo_raw", angle)
+    except Exception as e:
+        logger.error(f"servo_raw failed: {e}")
+        client.publish(REPLY_TOPIC, f"servo_raw failed: {e}", qos=1)
+        return
+    ok = servo_done.wait(5.0)
+    msg = (f"servo_raw: jumped {start} -> {angle} in one write"
+           + (f", released after {time.monotonic() - t:.1f} s" if ok else ", no servo_done within 5 s")
+           + (" (follow is on and may move it again)" if following() else ""))
+    logger.info(msg)
+    client.publish(REPLY_TOPIC, msg, qos=1)
+
+
 def snapshot():
     """Debug: save one annotated frame on the board (never sent anywhere), reply in text."""
     if not cpu_turn.acquire(timeout=LLM_TIMEOUT_S):
@@ -974,6 +1002,10 @@ def worker():
                 with lock:
                     elf["activity"] = "busy"
                 (servo_test if text == "/servo_test" else sweep)(cancel_epoch[0])
+            elif SERVO_RAW_RE.match(text):
+                with lock:
+                    elf["activity"] = "busy"
+                servo_raw(int(SERVO_RAW_RE.match(text).group(1)))
             elif text == "/snapshot":
                 with lock:
                     elf["activity"] = "busy"

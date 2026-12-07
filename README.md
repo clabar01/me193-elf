@@ -110,7 +110,8 @@ both import it.
   guard mode, and `disarm` or `guard off` turns it off at once; `follow me` and
   `stop following` start and end follow mode; `/look` runs one look; `/snapshot` saves
   a debug picture on the board (below); `/servo_test`
-  runs the servo vs. yaw test below; `/record` and `/sweep` are for recording guard data.
+  runs the servo vs. yaw test below; `/servo_raw <angle>` jumps the servo there in one
+  write (no easing or steps), to tell ticking from the stepping apart from the signal; `/record` and `/sweep` are for recording guard data.
 - **Topic `plan`:** every LLM command publishes `{"command", "raw", "plan", "timing"}`.
   `timing` splits the time into `prompt_ms` (reading the prompt), `predict_ms`
   (writing the plan) and `overhead_ms`, with token counts. The app log has the same split.

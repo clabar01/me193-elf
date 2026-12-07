@@ -46,6 +46,9 @@
 //   Bridge.provide("matrix_clear")      stop any scroll and blank the matrix ("stop")
 //   Bridge.provide("servo_to", angle)   start moving the servo to angle (clamped 0..180)
 //   Bridge.provide("servo_stop")        stop the servo where it is now ("stop")
+//   Bridge.provide("servo_raw", angle)  debug: ONE write of angle, no easing or steps
+//                                       (the servo jumps at its own speed), held
+//                                       SERVO_RAW_HOLD_MS, then servo_done like a move
 //   Bridge.notify("servo_done", angle)  the servo has reached its target (or stopped)
 //                                       and been released, so it is idle and still
 //
@@ -81,6 +84,7 @@ const float SERVO_MAX_DEG_PER_S = 50.0f;       // = 1 degree per 20 ms pulse; 0-
 const float SERVO_ACCEL_DPS2 = 150.0f;         // ease in/out: full speed after 0.33 s and 8 degrees
 const float SERVO_MIN_DEG_PER_S = 4.0f;        // slowest creep at the very end, so it always arrives
 const int SERVO_MIN_US = 544, SERVO_MAX_US = 2400;   // Servo.write's 0..180 mapping
+const uint32_t SERVO_RAW_HOLD_MS = 1000;       // servo_raw: a full jump takes the servo itself ~0.5 s
 const uint32_t SERVO_HOLD_MS = 300;            // keep driving this long after arriving, then detach
 const int SERVO_BOOT_BURSTS = 16;              // boot soft start: bursts of 1-4 pulses...
 const uint32_t SERVO_BOOT_REST_MS = 100;       // ...with this rest between them
@@ -251,6 +255,8 @@ float servoVel = 0;                            // deg/s, signed
 volatile int servoTarget = SERVO_HOME;
 volatile bool servoMoving = false;
 volatile bool servoStopReq = false;
+volatile int servoRawReq = -1;                 // servo_raw angle waiting for loop(), -1 = none
+uint32_t servoHoldMs = SERVO_HOLD_MS;          // this hold's length (longer after servo_raw)
 bool servoHolding = false;                     // arrived, still driven until SERVO_HOLD_MS
 uint32_t lastServoStepMs = 0;
 uint32_t servoArrivedMs = 0;
@@ -311,12 +317,17 @@ void servo_stop() {
   servoMoving = true;                            // reports servo_done at once
 }
 
+void servo_raw(int angle) {
+  servoRawReq = constrain(angle, 0, 180);
+}
+
 void servoArrive() {
   servoMoving = false;
   servoVel = 0;
   if (elfServo.attached()) {                     // hold a moment, then release
     servoHolding = true;
     servoArrivedMs = millis();
+    servoHoldMs = SERVO_HOLD_MS;
   } else {                                       // nothing to do (already there)
     Bridge.notify("servo_done", servoPos);
   }
@@ -327,6 +338,21 @@ void servoArrive() {
 // distance v^2 / 2a. If the target changes mid-move toward the other side, it
 // brakes first, so it never reverses abruptly. At most 1 degree per pulse.
 void updateServo() {
+  if (servoRawReq >= 0) {                        // debug jump: one write, nothing in between
+    int angle = servoRawReq;
+    servoRawReq = -1;
+    servoMoving = false;
+    servoStopReq = false;
+    servoVel = 0;
+    servoTarget = angle;
+    servoPosF = angle;
+    servoPos = angle;
+    servoAttach(servoPosF);                      // attach (if released) + the single write
+    servoHolding = true;
+    servoArrivedMs = millis();
+    servoHoldMs = SERVO_RAW_HOLD_MS;
+    return;
+  }
   if (servoMoving) {
     if (millis() - lastServoStepMs < SERVO_TICK_MS) return;
     const float dt = SERVO_TICK_MS / 1000.0f;   // one pulse
@@ -371,7 +397,7 @@ void updateServo() {
     servoWriteDeg(servoPosF);
     return;
   }
-  if (servoHolding && millis() - servoArrivedMs >= SERVO_HOLD_MS) {
+  if (servoHolding && millis() - servoArrivedMs >= servoHoldMs) {
     servoHolding = false;
     servoRelease();
     Bridge.notify("servo_done", servoPos);
@@ -605,6 +631,7 @@ void setup() {
   Bridge.provide("matrix_clear", matrix_clear);
   Bridge.provide("servo_to", servo_to);
   Bridge.provide("servo_stop", servo_stop);
+  Bridge.provide("servo_raw", servo_raw);
 
   servoSoftStart();                              // center (and release) first, then measure the gyro bias
 
