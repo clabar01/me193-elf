@@ -26,6 +26,32 @@ def test_angle_for():
     assert vision.angle_for(0.0, hfov=60) == 60
 
 
+def test_x_for_inverts_angle_for():
+    for sign in (1, -1):
+        for x in (0.1, 0.3, 0.5, 0.7, 0.9):
+            a = vision.angle_for(x, sign=sign)
+            assert abs(vision.x_for(a, sign=sign) - x) < 0.02       # angle is rounded to 1 deg
+    assert vision.x_for(0) is None and vision.x_for(180) is None    # outside the picture
+
+
+def test_snapshot_drawn_and_saved(tmp_path=None):
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return                                                      # board-only deps: skip
+    import tempfile
+    folder = Path(tmp_path or tempfile.mkdtemp())
+    frame = np.zeros((vision.HEIGHT, vision.WIDTH, 3), np.uint8)
+    people = [dict(P(0.2), where="left"), dict(P(0.7, 0.3, 0.8), where="right")]
+    for _ in range(3):
+        path = vision.save_snapshot(frame, people, servo_deg=80, folder=folder, keep=2)
+    img = cv2.imread(str(folder / "latest.jpg"))
+    assert img.shape == frame.shape and img.any()                  # something was drawn
+    assert path.exists() and len(list(folder.glob("snapshot-*.jpg"))) <= 2
+    assert not frame.any()                                          # the frame itself is untouched
+
+
 def test_biggest_and_summary():
     near, far = P(0.8, 0.3, 0.8), P(0.2, 0.1, 0.3)
     assert vision.biggest([far, near]) is near and vision.biggest([]) is None

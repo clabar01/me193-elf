@@ -14,3 +14,6 @@ board/.board
 
 # Board app runtime data (naughty_count etc.)
 board/data/
+
+# Debug snapshots (board only; see vision.save_snapshot)
+board/snapshots/

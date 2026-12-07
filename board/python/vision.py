@@ -28,7 +28,13 @@ but on the real elf +1 turned it away from the person, so it is -1 (tested
 2026-12-06: a person on the left of the picture -> a smaller angle). With a ~60 deg webcam the elf can only face 60..120: people outside that
 cone aren't in the picture.
 
-The pure functions (where, angle_for, biggest, summary) need nothing but the
+Debug snapshot (main.py "/snapshot"): draw() puts the person boxes, each one's
+x and the angle follow would command, the frame's center line and where the
+servo points now onto a frame, and save_snapshot() writes it as a JPEG in
+SNAPSHOT_DIR on the board (the app's snapshots/ folder). It is never sent
+anywhere; copy it off the board with scp.
+
+The pure functions (where, angle_for, x_for, biggest, summary) need nothing but the
 standard library, so tests run without numpy, OpenCV or onnxruntime.
 
     python3 vision.py --bench IMAGE [--runs N]   timing on the board (JSON)
@@ -51,6 +57,8 @@ WIDTH, HEIGHT = 640, 480    # camera frame
 SETTLE_S = 1.0              # after opening: let auto exposure settle
 HFOV_DEG = 60.0             # webcam's horizontal field of view (check it: README)
 TURN_SIGN = -1              # -1: person on the left -> smaller servo angle (tested on the elf, see above)
+SNAPSHOT_DIR = Path(__file__).resolve().parent.parent / "snapshots"    # on the board: ~/ArduinoApps/me193_elf/snapshots
+SNAPSHOT_KEEP = 20          # older snapshots are deleted
 THREADS = 4                 # onnxruntime threads (all 4 cores; YOLO never runs while the LLM generates)
 
 
@@ -65,6 +73,15 @@ def angle_for(x, hfov=HFOV_DEG, sign=TURN_SIGN):
     """Servo angle that faces a person whose box center is at x (0..1)."""
     bearing = math.degrees(math.atan((x - 0.5) * 2 * math.tan(math.radians(hfov) / 2)))
     return int(round(max(0.0, min(180.0, 90.0 - sign * bearing))))
+
+
+def x_for(angle, hfov=HFOV_DEG, sign=TURN_SIGN):
+    """Inverse of angle_for: where in the picture (0..1) a servo angle points,
+    or None if that is outside the picture."""
+    bearing = (90.0 - angle) / sign
+    if abs(bearing) >= hfov / 2:
+        return None
+    return 0.5 + math.tan(math.radians(bearing)) / (2 * math.tan(math.radians(hfov) / 2))
 
 
 def biggest(people):
@@ -230,8 +247,9 @@ class Eyes:
         if self.cap is None:
             self.cap, self.device = open_camera(self.log)
 
-    def look(self, keep_open=False):
-        """One fresh frame -> {count, people, summary, device, timing}. Raises CameraError."""
+    def look(self, keep_open=False, with_frame=False):
+        """One fresh frame -> {count, people, summary, device, timing}. Raises CameraError.
+        with_frame: return (result, frame) instead, for a snapshot."""
         with self.lock:
             t0 = time.perf_counter()
             try:
@@ -244,7 +262,8 @@ class Eyes:
                     raise CameraError(f"{self.device} stopped giving frames")
                 t2 = time.perf_counter()
                 people, timing = self.detector.detect(frame)
-                del frame
+                if not with_frame:
+                    del frame
             finally:
                 if not keep_open:
                     self._close()
@@ -252,8 +271,9 @@ class Eyes:
                           total_ms=round((time.perf_counter() - t0) * 1000))
             for p in people:
                 p["where"] = where(p["x"])
-            return {"count": len(people), "people": people, "summary": summary(people),
-                    "device": self.device, "timing": timing}
+            res = {"count": len(people), "people": people, "summary": summary(people),
+                   "device": self.device, "timing": timing}
+            return (res, frame) if with_frame else res
 
     def _close(self):
         if self.cap is not None:
@@ -263,6 +283,63 @@ class Eyes:
     def close(self):
         with self.lock:
             self._close()
+
+
+# ---------- debug snapshot (stays on the board) ----------
+
+def draw(frame, people, servo_deg=None):
+    """Copy of frame with what follow sees and decides drawn on it."""
+    import cv2
+    img = frame.copy()
+    h, w = img.shape[:2]
+    font, aa = cv2.FONT_HERSHEY_SIMPLEX, cv2.LINE_AA
+
+    def text(s, org, color, scale=0.5):
+        """Text with a dark outline, moved so all of it stays inside the image."""
+        (tw, th), _ = cv2.getTextSize(s, font, scale, 1)
+        x, y = min(max(2, org[0]), w - tw - 2), min(max(th + 2, org[1]), h - 3)
+        cv2.putText(img, s, (x, y), font, scale, (0, 0, 0), 3, aa)
+        cv2.putText(img, s, (x, y), font, scale, color, 1, aa)
+
+    cv2.line(img, (w // 2, 0), (w // 2, h), (200, 200, 200), 1, aa)     # x = 0.5 -> 90 deg
+    for i in (1, 2):                                                     # left / center / right
+        cv2.line(img, (w * i // 3, h - 12), (w * i // 3, h), (200, 200, 200), 1)
+    if servo_deg is not None:                                            # where the elf points now
+        sx = x_for(servo_deg)
+        if sx is not None:
+            cv2.line(img, (int(sx * w), 0), (int(sx * w), h), (255, 200, 0), 2, aa)
+            text(f"servo now {servo_deg}", (int(sx * w) + 4, 70), (255, 200, 0))
+    target = biggest(people)
+    for p in people:
+        color = (0, 255, 0) if p is target else (0, 200, 255)
+        x0, y0 = int((p["x"] - p["w"] / 2) * w), int((p["y"] - p["h"] / 2) * h)
+        x1, y1 = int((p["x"] + p["w"] / 2) * w), int((p["y"] + p["h"] / 2) * h)
+        cv2.rectangle(img, (x0, y0), (x1, y1), color, 2)
+        cv2.line(img, (int(p["x"] * w), y0), (int(p["x"] * w), y1), color, 1, aa)
+        label = f"x={p['x']:.2f} -> {angle_for(p['x'])} deg" + (" TARGET" if p is target else "")
+        text(label, (x0, y0 - 6), color)
+        text(f"{p['where']}, conf {p['conf']:.2f}", (x0 + 4, y1 - 6), color, 0.45)
+    cv2.rectangle(img, (0, 0), (w, 44), (0, 0, 0), -1)                   # header band
+    text(f"{summary(people)}   {time.strftime('%Y-%m-%d %H:%M:%S')}   (camera image as captured, not mirrored)",
+         (6, 17), (255, 255, 255), 0.45)
+    text(f"TURN_SIGN {TURN_SIGN:+d}, HFOV {HFOV_DEG:g}: left edge -> {angle_for(0.0)} deg, "
+         f"center -> 90, right edge -> {angle_for(1.0)} deg", (6, 37), (255, 255, 255), 0.45)
+    return img
+
+
+def save_snapshot(frame, people, servo_deg=None, folder=SNAPSHOT_DIR, keep=SNAPSHOT_KEEP):
+    """Draw and save as folder/snapshot-<time>.jpg and folder/latest.jpg; returns the first path."""
+    import cv2
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    img = draw(frame, people, servo_deg)
+    path = folder / f"snapshot-{time.strftime('%Y%m%d-%H%M%S')}.jpg"
+    for p in (path, folder / "latest.jpg"):
+        if not cv2.imwrite(str(p), img, [cv2.IMWRITE_JPEG_QUALITY, 85]):
+            raise OSError(f"can't write {p}")
+    for old in sorted(folder.glob("snapshot-*.jpg"))[:-keep]:
+        old.unlink(missing_ok=True)
+    return path
 
 
 def bench(image, runs=20):

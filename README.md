@@ -108,7 +108,8 @@ both import it.
 - **Fast paths (no LLM):** exactly `/status`; `stop` cancels the running plan, drops
   queued commands, clears the matrix and stops the servo where it is; `guard on` arms
   guard mode, and `disarm` or `guard off` turns it off at once; `follow me` and
-  `stop following` start and end follow mode; `/look` runs one look; `/servo_test`
+  `stop following` start and end follow mode; `/look` runs one look; `/snapshot` saves
+  a debug picture on the board (below); `/servo_test`
   runs the servo vs. yaw test below; `/record` and `/sweep` are for recording guard data.
 - **Topic `plan`:** every LLM command publishes `{"command", "raw", "plan", "timing"}`.
   `timing` splits the time into `prompt_ms` (reading the prompt), `predict_ms`
@@ -275,6 +276,15 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
 - **YOLO never runs while the LLM generates:** the LLM call and a YOLO frame take turns
   on one lock. A command waits at most one frame (~0.2 s), and follow skips frames while
   the LLM is planning.
+- **Debugging follow:** `/snapshot` takes one frame and saves it as a JPEG on the board
+  only, in `~/ArduinoApps/me193_elf/snapshots/` (`latest.jpg`, plus the last 20 by
+  time). The JPEG shows each person's box and x, the angle follow would turn to (the
+  biggest box is marked TARGET), the center line (90), and a blue line where the servo
+  points now. Only text goes over MQTT. To copy it to the Mac, run
+  `scp arduino@airfour.local:ArduinoApps/me193_elf/snapshots/latest.jpg ~/Desktop/`.
+  Every follow step is also logged on the board, for example "follow: person x=0.310
+  (left, biggest of 1) -> 72 deg, turning; servo was 90". To read the log, run
+  `ssh arduino@airfour.local docker logs --tail 80 me193_elf-main-1`.
 - **Qwen doesn't pick the camera skills:** it got 0 of the 3 camera tests on the Mac (Llama
   got 2), even with one `look` example and several wordings tried. So `follow me`,
   `stop following` and `/look` are exact fast paths, like the guard words.

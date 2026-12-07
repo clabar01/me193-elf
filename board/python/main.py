@@ -28,6 +28,13 @@ Fast paths (answered at once, never sent to the LLM):
                            to servo_test: {"step", "commanded_deg", "commanded_change_deg",
                            "yaw_change_deg", "yaw_std_deg", "ts"} (changes are from
                            the first 90). tools/servo_yaw_test.py saves them as CSV.
+    exactly "/snapshot"  -> (queued like /look, no LLM) debug: one frame with the
+                           person boxes, each one's x, the angle follow would
+                           command and where the servo points now drawn on it,
+                           saved as a JPEG on the board only (snapshots/latest.jpg
+                           and snapshots/snapshot-<time>.jpg, last 20 kept; see
+                           vision.save_snapshot). Never sent over MQTT: the reply
+                           is text (file name, people, x -> angle).
     "guard on"           -> arm guard mode, reply "guard on" (or the no-sound note)
     "disarm", "guard off" -> guard off at once, alarm stopped, reply "disarmed"
                            These three are exact (any case, extra spaces and a
@@ -115,7 +122,9 @@ Follow mode: about once a second (FOLLOW_PERIOD_S), take a frame, pick the
 biggest person box, turn its horizontal center into a servo angle
 (vision.angle_for: 90 at the center of the picture, scaled by the camera's field
 of view, clamped to 0..180) and turn there (if it is FOLLOW_DEADBAND_DEG or more
-from the last angle). Every frame is published to look with "follow": true.
+from the last angle). Every frame is published to look with "follow": true,
+and every step is logged ("follow: person x=0.31 (left, biggest of 2) -> 72 deg,
+turning; servo was 90").
 It ends after FOLLOW_S, on "stop following", follow(off), "stop", or a camera
 error, with a reply saying why. Frames are skipped while a plan runs or the LLM
 is thinking. Guard mode stays off while following: following turns guard off
@@ -451,7 +460,7 @@ def on_message(client, userdata, msg):
         if text == "/status":                       # fast path, even while a plan runs
             publish_status("status")
             logger.info("answered /status")
-        elif text in ("/servo_test", "/sweep", "/look"):
+        elif text in ("/servo_test", "/sweep", "/look", "/snapshot"):
             commands.put(text)                      # runs in the worker, after any plan
             return
         elif exact in GUARD_OFF_WORDS:              # safety-critical: never the LLM
@@ -625,6 +634,30 @@ def people_text(res):
     return res["summary"]
 
 
+def snapshot():
+    """Debug: save one annotated frame on the board (never sent anywhere), reply in text."""
+    if not cpu_turn.acquire(timeout=LLM_TIMEOUT_S):
+        client.publish(REPLY_TOPIC, "snapshot: the LLM kept me busy", qos=1)
+        return
+    try:
+        res, frame = eyes.look(keep_open=following(), with_frame=True)
+        with lock:
+            servo = elf["servo"]
+        path = vision.save_snapshot(frame, res["people"], servo)
+        del frame
+    except Exception as e:                      # CameraError, disk full, ...
+        logger.warning(f"snapshot failed: {e}")
+        client.publish(REPLY_TOPIC, f"snapshot failed: {e}", qos=1)
+        return
+    finally:
+        cpu_turn.release()
+    seen = "; ".join(f"x={p['x']:.2f} ({p['where']}) -> {vision.angle_for(p['x'])} deg"
+                     for p in res["people"]) or "no people"
+    msg = f"snapshot saved on the board: snapshots/{path.name} (also latest.jpg). {seen}; servo now {servo}"
+    logger.info(msg)
+    client.publish(REPLY_TOPIC, msg, qos=1)
+
+
 def following():
     t = follow["thread"]
     return t is not None and t.is_alive()
@@ -670,17 +703,28 @@ def follow_loop(stop_ev):
             if res is not None and "error" in res:
                 why = f"camera error: {res['error']}"
                 break
+            if res is None:
+                logger.info("follow: frame skipped (a plan or the LLM is busy)")
             if res is not None:
                 frames += 1
                 target, angle = vision.biggest(res["people"]), None
+                with lock:
+                    servo_was = elf["servo"]
+                if not target:
+                    logger.info(f"follow: no person; servo stays at {servo_was}")
                 if target:
                     angle = vision.angle_for(target["x"])
+                    step = (f"follow: person x={target['x']:.3f} ({target['where']}, biggest of "
+                            f"{res['count']}) -> {angle} deg")
                     if last_angle is None or abs(angle - last_angle) >= FOLLOW_DEADBAND_DEG:
                         try:
                             Bridge.call("servo_to", angle)
                             last_angle = angle
+                            logger.info(f"{step}, turning; servo was {servo_was}")
                         except Exception as e:
-                            logger.warning(f"follow: servo_to failed: {e}")
+                            logger.warning(f"{step}: servo_to failed: {e}")
+                    else:
+                        logger.info(f"{step}, within {FOLLOW_DEADBAND_DEG} deg of {last_angle}: not turning")
                 publish_look(res, follow=True, target=target, angle=angle)
             stop_ev.wait(max(0.0, FOLLOW_PERIOD_S - (time.monotonic() - t0)))
         if stop_ev.is_set():
@@ -794,6 +838,10 @@ def worker():
                 with lock:
                     elf["activity"] = "busy"
                 (servo_test if text == "/servo_test" else sweep)(cancel_epoch[0])
+            elif text == "/snapshot":
+                with lock:
+                    elf["activity"] = "busy"
+                snapshot()
             elif text == "/look":
                 with lock:
                     elf["activity"] = "busy"
