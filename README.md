@@ -307,7 +307,7 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
   is under 36° (webcams are about 55-78°); the next frame corrects the rest.
   It doesn't move while the person is within 0.06 of the center (about 3.6°), so the
   goal is to keep you on the camera's center line. Each step is one servo jump. After
-  it, follow waits for `servo_done` (sent after the servo is released), plus 0.15 s,
+  it, follow waits for `servo_done` (sent once the jump's hold is over), plus 0.15 s,
   and throws away the buffered frames, so the next decision uses a frame taken
   after the servo stopped. A step takes about 0.6 s in all, so someone 25° off center
   is centered in about 3 steps.
@@ -363,7 +363,7 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
 | 4 | 224.9 ms | 222.7 | 230.5 | 8.3 | 215.2 | 1.4 | 3 |
 
 So follow uses all 4 cores, which is safe because the LLM never runs at the same time. A frame
-then takes about a quarter of a second, which leaves most of each 1 s follow cycle free.
+then takes about a quarter of a second of each follow step (about 0.6 s with the jump and settle).
 A `look` also opens the camera and waits 1 s for its exposure, so it takes about
 1.3 s in total. Follow keeps the camera open.
 
@@ -420,6 +420,9 @@ the suite. It was committed before any later prompt change. Nothing is ever tune
 against it: it runs once, on the board with Qwen, and its score is reported separately.
 
 ### Results (47 commands, `results/*.csv`)
+
+All the final results tables, the servo diagnosis and the known limitations are collected in
+[`results/SUMMARY.md`](results/SUMMARY.md).
 
 | | Qwen 0.5B, board | Qwen 0.5B, Mac | Llama 1B, Mac |
 | --- | --- | --- | --- |
