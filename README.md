@@ -127,7 +127,14 @@ stays on the header I2C pins). The sketch drives it with the `Servo` library:
   next move re-attaches it at the same angle. This core makes the servo pulses in
   software and they jitter when the board is busy, so a held servo quivers; idle, it
   can't, and its buzz can't disturb the yaw. `servo_done` means "arrived and released".
-- **Smooth:** 3° every 33 ms (90°/s), so the elf doesn't wobble; 0 to 180 takes 2 s.
+- **Smooth:** every move eases in and out. It speeds up at 150°/s² to at most 50°/s
+  and slows down the same way before the target. The position is updated on every
+  servo pulse (every 20 ms, the fastest a servo takes a new position), by at most 1°,
+  and by fractions of a degree while speeding up and slowing down (`writeMicroseconds`;
+  the Zephyr Servo library times pulses in 4 µs ticks, about 0.4°). A 10° follow step
+  takes about 0.45 s, 90 to 180 takes 2.1 s, and 0 to 180 takes 3.9 s. The old 3° jumps
+  at 90°/s were faster but jerkier; with at most 1° per 20 ms pulse, 50°/s is the top
+  speed. Angles stay 0..180 with 90 = forward.
   The sketch tells Python when it arrives (`servo_done`), and the plan waits for that.
 - **Clamped** to 0..180 in the sketch too, whatever Python sends.
 
@@ -250,8 +257,9 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
   Ultralytics or torch. The checks on the Mac (`bus.jpg`, `zidane.jpg`) find the same
   people at the same places as Ultralytics. The `.onnx` file isn't in git (`models/`
   is ignored like the LLM models). `deploy_board.sh` copies it.
-- **Snapshots never leave the board:** a frame exists only in memory until it has been
-  through YOLO. Only the counts and boxes are published, to `ME193/q/ceci/look`:
+- **Frames stay on the board or your network:** a frame exists only in memory until it has
+  been through YOLO, except for `/snapshot` (a JPEG on the board) and the live view
+  below (served on the local network while it is on). Over MQTT, only the counts and boxes are published, to `ME193/q/ceci/look`:
   `{"count", "people": [{"x", "y", "w", "h", "conf", "where"}], "summary", "device", "timing"}`,
   with x and y from 0 to 1.
 - **`look()`:** one frame. Each person is `left`, `center` or `right` by thirds of the
@@ -260,13 +268,15 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
   camera isn't working (...)".
 - **`follow(on)`:** the camera is on the elf and turns with it, so a person's x in the
   picture is relative to where the elf faces now. Follow is therefore a closed loop
-  of small relative steps. About once a second it takes a frame, picks the biggest
+  of small relative steps. Up to twice a second it takes a frame, picks the biggest
   person box (probably the nearest person), and turns to
   `servo + TURN_SIGN * K * (0.5 - x) * HFOV`, clamped to 0..180. K is 0.5, so each step
   goes only half way and doesn't overshoot; the next frame corrects the rest.
   It doesn't move while the person is within 0.08 of the center. After each step it
-  waits for the servo to stop, plus 0.3 s, and throws away the buffered frames, so
-  the next decision uses a frame taken after the servo stopped.
+  waits for `servo_done` (sent 0.3 s after the eased move arrives), plus 0.15 s, and
+  throws away the buffered frames, so the next decision uses a frame taken after the
+  servo stopped. Steps are small and eased, so following looks smooth without moving
+  while the camera is deciding.
   `TURN_SIGN = +1` was set on the real elf: "turn to 150" turns it to the left as seen
   from behind the camera, so a person on the left of the picture (x < 0.5) increases
   the angle. `HFOV_DEG` is 60, a typical webcam, until it is measured; with K = 0.5
@@ -282,6 +292,19 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
 - **YOLO never runs while the LLM generates:** the LLM call and a YOLO frame take turns
   on one lock. A command waits at most one frame (~0.2 s), and follow skips frames while
   the LLM is planning.
+- **Live view (`/view on`, `/view off`):** a web page on the board at
+  `http://airfour.local:7000/` (the reply gives the board's IP address too) with the camera
+  feed at about 3 fps. The person boxes, x, the target, the no-step band and the servo
+  angle are drawn on it. While following, it shows follow's own frames with its decision
+  ("follow: x=0.31 step +5.7 -> 96, turning"). It is the finger lock's approach (an MJPEG
+  `/stream` in an `<img>`) on a standard-library server (`board/python/view.py`) that runs
+  only between `/view on` and `/view off`. While it's off, nothing answers on port 7000.
+  YOLO for the view also waits for the LLM. **Local network only:** the board's
+  address is private, behind the router, and the view is off unless you turn it on. The
+  app also refuses non-private addresses, but Docker's port proxy makes every visitor
+  appear as the Docker gateway (172.28.0.1), so that check can't tell clients apart.
+  Anyone on the same Wi-Fi can watch while the view is on; on Tufts_Robot, that is
+  the whole network. `app.yaml` publishes port 7000.
 - **Debugging follow:** `/snapshot` takes one frame and saves it as a JPEG on the board
   only, in `~/ArduinoApps/me193_elf/snapshots/` (`latest.jpg`, plus the last 20 by
   time). The JPEG shows each person's box and x, the step follow would take and the angle (the

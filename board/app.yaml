@@ -9,7 +9,7 @@ icon: 🧝
 
 # A list of network ports that the application exposes.
 # Example: [80, 443]
-ports: []
+ports: [7000]                # live debug view (python/view.py), only served between /view on and /view off
 
 # A list of bricks used by this application.
 bricks: []

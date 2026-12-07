@@ -1,7 +1,9 @@
 """The elf's eyes: grab a webcam frame and find people with YOLOv8n, on the board.
 
-Used by main.py for look() and follow(). Nothing here sends images anywhere:
-frames live only in this process's memory and are dropped after detection.
+Used by main.py for look(), follow(), /snapshot and the live view. Nothing here
+sends images anywhere: frames live only in this process's memory, except a
+snapshot (a JPEG on the board) and jpeg() for the live view (view.py, local
+network only, while it is on).
 
 Camera: the webcam is mounted on the elf and turns with it (on the board's USB
 through a powered hub). It is opened like the finger lock's
@@ -289,8 +291,8 @@ class Eyes:
 
 # ---------- debug snapshot (stays on the board) ----------
 
-def draw(frame, people, servo_deg=None):
-    """Copy of frame with what follow sees and decides drawn on it."""
+def draw(frame, people, servo_deg=None, note=None):
+    """Copy of frame with what follow sees and decides drawn on it (note: a line at the bottom)."""
     import cv2
     img = frame.copy()
     h, w = img.shape[:2]
@@ -324,7 +326,19 @@ def draw(frame, people, servo_deg=None):
          (6, 17), (255, 255, 255), 0.45)
     text(f"servo now {servo_deg}; step = {TURN_SIGN:+d} * {FOLLOW_K:g} * (0.5 - x) * {HFOV_DEG:g}, "
          f"none inside the blue band (|x - 0.5| < {CENTER_BAND:g})", (6, 37), (255, 255, 255), 0.45)
+    if note:
+        cv2.rectangle(img, (0, h - 24), (w, h), (0, 0, 0), -1)
+        text(note, (6, h - 7), (0, 255, 255), 0.5)
     return img
+
+
+def jpeg(img, quality=70):
+    """Encoded JPEG bytes (for the live view; never saved or sent off the local network)."""
+    import cv2
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise ValueError("JPEG encoding failed")
+    return buf.tobytes()
 
 
 def save_snapshot(frame, people, servo_deg=None, folder=SNAPSHOT_DIR, keep=SNAPSHOT_KEEP):

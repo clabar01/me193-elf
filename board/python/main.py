@@ -35,6 +35,11 @@ Fast paths (answered at once, never sent to the LLM):
                            and snapshots/snapshot-<time>.jpg, last 20 kept; see
                            vision.save_snapshot). Never sent over MQTT: the reply
                            is text (file name, people, x -> angle).
+    exactly "/view on", "/view off" -> start / stop the live debug view: a web page
+                           on the board (view.py, port 7000, local network only)
+                           with the camera feed at ~VIEW_FPS and the boxes, x,
+                           target, center band and servo angle drawn on it. The
+                           reply has the URL. Nothing is served while it is off.
     "guard on"           -> arm guard mode, reply "guard on" (or the no-sound note)
     "disarm", "guard off" -> guard off at once, alarm stopped, reply "disarmed"
                            These three are exact (any case, extra spaces and a
@@ -117,6 +122,11 @@ holds it while it runs). A frame takes ~1 s for look (opening the camera
 and letting exposure settle) and well under that while following (camera kept
 open); the README has the measured times.
 
+Live view (/view on): while on, a view thread takes ~VIEW_FPS YOLO frames
+(only when the LLM isn't generating) and pushes them, annotated, to the page;
+while following, the page shows follow's own frames with its decision instead
+(no second YOLO). The camera stays open while following or viewing.
+
 Follow mode: a closed loop of small relative steps (the camera turns with the
 elf, so x is relative to where it faces now). About once a second
 (FOLLOW_PERIOD_S), take a frame, pick the biggest person box and step the servo
@@ -160,6 +170,7 @@ from arduino.app_utils import App, Bridge, Logger
 
 import guard
 import planner
+import view as liveview
 import vision
 from speaker import Speaker
 
@@ -182,7 +193,7 @@ WARM_RETRY_S = 10.0
 HEARTBEAT_S = 10.0
 YAW_STALE_S = 2.0           # no imu_yaw for this long: yaw unknown
 SCROLL_STEP_S = 0.08        # must match SCROLL_STEP_MS in the sketch
-SERVO_DEG_PER_S = 90        # must match SERVO_DEG_PER_S in the sketch
+SERVO_DEG_PER_S = 50        # top speed, must match SERVO_MAX_DEG_PER_S in the sketch (moves ease in and out)
 SERVO_SETTLE_S = 1.5        # servo test: wait after arriving before measuring
 SERVO_AVG_S = 0.5           # servo test: average the yaw over this long
 ALARM_TEXT = "PUT ME DOWN"
@@ -190,8 +201,10 @@ ALARM_REPEAT_S = (13 + 6 * len(ALARM_TEXT)) * SCROLL_STEP_S + 0.5   # one scroll
 GUARD_FILE = Path(__file__).resolve().parent.parent / "data" / "guard.json"
 GUARD_OFF_WORDS = ("disarm", "guard off")   # exact fast paths, see on_message
 FOLLOW_S = 60.0             # follow mode stops by itself after this
-FOLLOW_PERIOD_S = 1.0       # one frame (and maybe one turn) per this
-FOLLOW_SETTLE_S = 0.3       # after the servo stops: let the elf stop wobbling before the next frame
+FOLLOW_PERIOD_S = 0.5       # at most one frame (and maybe one turn) per this; a turn makes it longer
+FOLLOW_SETTLE_S = 0.15      # after servo_done (sent 0.3 s after it arrives): before the next frame
+VIEW_FPS = 3                # live view frames per second (each is a YOLO frame)
+VIEW_PORT = liveview.PORT   # app.yaml publishes it
 FOLLOW_DROP_FRAMES = 4      # after a turn, frames thrown away (taken while it moved)
 RECORD_RE = re.compile(r"^/record ([A-Za-z0-9_-]{1,30}) (\d{1,2})$")
 RECORD_COLS = ["t", "ax", "ay", "az", "gx", "gy", "gxy_peak", "adev_peak", "moving"]
@@ -245,6 +258,8 @@ alarm_stop.set()                                # set = no alarm running
 speaker = Speaker(log=logger.warning)
 recording = {"label": None, "end": 0.0, "t0": 0.0, "rows": []}   # used under `lock`
 eyes = vision.Eyes(log=logger.info)
+live = liveview.LiveView(port=VIEW_PORT, log=logger.info)
+view_state = {"stop": None}
 cpu_turn = threading.Lock()                     # LLM generation and YOLO take turns on this
 follow = {"stop": threading.Event(), "thread": None, "until": 0.0, "why": None}   # under follow_lock
 follow_lock = threading.Lock()
@@ -287,6 +302,7 @@ def status_dict(kind):
         "guard": {"armed": g["armed"], "alarming": g["alarming"], "last": g["last"]},
         "follow": {"on": f_left is not None, "seconds_left": None if f_left is None else round(f_left)},
         "camera": s["camera"],
+        "view": {"on": live.on, "url": view_url() if live.on else None},
         "llm": {"url": LLM_URL, "ok": s["llm_ok"], "warm": s["llm_warm"],
                 "last_ms": s["llm_ms"], "last_timing": s["llm_timing"]},
         "client_id": CLIENT_ID,
@@ -470,6 +486,10 @@ def on_message(client, userdata, msg):
         elif exact in GUARD_OFF_WORDS:              # safety-critical: never the LLM
             guard_off(exact)
             client.publish(REPLY_TOPIC, "disarmed", qos=1)
+        elif exact in ("/view on", "/view off"):
+            msg = view_on() if exact == "/view on" else view_off()
+            logger.info(msg)
+            client.publish(REPLY_TOPIC, msg, qos=1)
         elif exact == "follow me":
             start_follow()
         elif exact == "stop following":
@@ -606,15 +626,25 @@ def sweep(epoch):
 
 # ---------- camera: look and follow ----------
 
-def look_now(keep_open=False, wait_s=LLM_TIMEOUT_S, drop=1):
+def camera_in_use():
+    """Following or viewing: keep the camera open between frames."""
+    return following() or live.on
+
+
+def look_now(keep_open=None, wait_s=LLM_TIMEOUT_S, drop=1, with_frame=False):
     """One YOLO frame, never while the LLM generates. Returns vision's result,
     {"error": ...} if the camera or model failed, or None if the LLM kept the CPU
-    for wait_s."""
+    for wait_s. with_frame: (result, frame or None) instead. keep_open None: keep
+    the camera open if following or viewing."""
+    if keep_open is None:
+        keep_open = camera_in_use()
     got = cpu_turn.acquire(timeout=wait_s) if wait_s > 0 else cpu_turn.acquire(blocking=False)
     if not got:
-        return None
+        return (None, None) if with_frame else None
+    frame = None
     try:
-        res = eyes.look(keep_open=keep_open, drop=drop)
+        out = eyes.look(keep_open=keep_open, drop=drop, with_frame=with_frame)
+        res, frame = out if with_frame else (out, None)
     except Exception as e:                      # CameraError, a broken model, ...
         logger.warning(f"look failed: {e}")
         res = {"error": str(e)}
@@ -623,7 +653,75 @@ def look_now(keep_open=False, wait_s=LLM_TIMEOUT_S, drop=1):
     res["ts"] = round(time.time(), 3)
     with lock:
         elf["camera"] = {k: res.get(k) for k in ("device", "count", "timing", "error", "ts")}
-    return res
+    return (res, frame) if with_frame else res
+
+
+# ---------- live view ----------
+
+def view_url():
+    host = os.environ.get("HOST_IP")            # the board's LAN address (set by App Lab)
+    url = f"http://{socket.gethostname() if not host else host}:{VIEW_PORT}/"
+    return url
+
+
+def push_view(frame, res, note=None, fps=None):
+    """Annotate a frame and hand it to the page (if the view is on)."""
+    if not live.on or frame is None:
+        return
+    with lock:
+        servo = elf["servo"]
+    try:
+        img = vision.draw(frame, res.get("people", []), servo, note)
+        f_left = max(0.0, follow["until"] - time.monotonic()) if following() else None
+        live.push(vision.jpeg(img), {
+            "servo_deg": servo, "summary": res.get("summary"), "count": res.get("count"),
+            "follow": None if f_left is None else f"on, {f_left:.0f} s left" + (f": {note}" if note else ""),
+            "yolo_ms": (res.get("timing") or {}).get("infer_ms"), "fps": fps})
+    except Exception as e:
+        logger.warning(f"view: frame not shown: {e}")
+
+
+def view_loop(stop_ev):
+    """~VIEW_FPS annotated frames while the view is on; follow supplies them while following."""
+    period, times = 1.0 / VIEW_FPS, []
+    try:
+        while not stop_ev.is_set():
+            t0 = time.monotonic()
+            if not following():
+                res, frame = look_now(keep_open=True, wait_s=0, with_frame=True)
+                if res is not None and "error" not in res:
+                    times = (times + [t0])[-10:]
+                    fps = round((len(times) - 1) / (times[-1] - times[0]), 1) if len(times) > 1 else None
+                    push_view(frame, res, fps=fps)
+                elif res is not None:
+                    live.push(b"", {"summary": f"camera error: {res['error']}"})
+                    stop_ev.wait(2.0)           # don't hammer a missing camera
+                del frame
+            stop_ev.wait(max(0.0, period - (time.monotonic() - t0)))
+    finally:
+        if not following():
+            eyes.close()
+
+
+def view_on():
+    if live.on:
+        return f"view already on: {view_url()}"
+    try:
+        live.start()
+    except OSError as e:
+        return f"view failed: {e}"
+    view_state["stop"] = threading.Event()
+    threading.Thread(target=view_loop, args=(view_state["stop"],), daemon=True, name="view").start()
+    return f"view on: {view_url()} (local network only; /view off to stop)"
+
+
+def view_off():
+    if not live.on:
+        return "view was off"
+    if view_state["stop"]:
+        view_state["stop"].set()
+    live.stop()
+    return "view off"
 
 
 def publish_look(res, **extra):
@@ -644,7 +742,7 @@ def snapshot():
         client.publish(REPLY_TOPIC, "snapshot: the LLM kept me busy", qos=1)
         return
     try:
-        res, frame = eyes.look(keep_open=following(), with_frame=True)
+        res, frame = eyes.look(keep_open=camera_in_use(), with_frame=True)
         with lock:
             servo = elf["servo"]
         path = vision.save_snapshot(frame, res["people"], servo)
@@ -723,41 +821,52 @@ def follow_loop(stop_ev):
             t0 = time.monotonic()
             with lock:
                 busy = elf["activity"] is not None      # a plan runs or the LLM thinks: skip
-            res = None
+            res, frame = None, None
             if busy:
                 logger.info("follow: frame skipped (a plan or the LLM is busy)")
             else:
-                res = look_now(keep_open=True, wait_s=0, drop=FOLLOW_DROP_FRAMES if moved else 1)
+                res, frame = look_now(keep_open=True, wait_s=0, drop=FOLLOW_DROP_FRAMES if moved else 1,
+                                      with_frame=live.on)
                 if res is None:
                     logger.info("follow: frame skipped (the LLM has the CPU)")
             if res is not None and "error" in res:
                 why = f"camera error: {res['error']}"
                 break
-            moved = False
+            note = None
             if res is not None:
+                moved = False                   # this frame was taken after the last move ended
                 frames += 1
                 target, new, step = vision.biggest(res["people"]), None, 0.0
                 with lock:
                     servo = elf["servo"]
                 if not target:
+                    note = "follow: no person, not turning"
                     logger.info(f"follow: no person; servo stays at {servo}")
                 else:
                     new, step = vision.follow_step(target["x"], servo)
                     line = (f"follow: person x={target['x']:.3f} (biggest of {res['count']}), off center "
                             f"{0.5 - target['x']:+.3f} -> step {step:+.1f} deg: {servo} -> {new}")
+                    note = f"follow: x={target['x']:.2f} step {step:+.1f} -> {new}"
                     if new == servo:
-                        logger.info(line + (", in the center band: not turning" if step == 0
-                                            else ", at the limit or under 1 deg: not turning"))
+                        why_not = "in the center band" if step == 0 else "at the limit or under 1 deg"
+                        note += f", {why_not}: not turning"
+                        logger.info(f"{line}, {why_not}: not turning")
                     else:
+                        note += ", turning"
                         logger.info(line + ", turning")
+                        push_view(frame, res, note)     # show the decision before the move
+                        frame = None
                         follow_step_turn(new, stop_ev)
                         turns, moved = turns + 1, True
                 publish_look(res, follow=True, target=target, servo=servo, step=round(step, 1), angle=new)
+                push_view(frame, res, note)
+            frame = None
             stop_ev.wait(max(0.0, FOLLOW_PERIOD_S - (time.monotonic() - t0)))
         if stop_ev.is_set():
             why = follow["why"] or "stopped"
     finally:
-        eyes.close()
+        if not live.on:
+            eyes.close()
     client.publish(REPLY_TOPIC, f"stopped following ({why})", qos=1)
     logger.info(f"follow ended: {why}, {frames} frames, {turns} turns")
 
