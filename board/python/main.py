@@ -600,6 +600,13 @@ def turn(angle, epoch):
     return not cancelled(epoch)
 
 
+def yaw_now():
+    """Current unwrapped yaw, or None if not tracking."""
+    with lock:
+        fresh = time.monotonic() - elf["yaw_at"] < YAW_STALE_S and elf["imu_state"] == 1
+        return elf["yaw"] if fresh else None
+
+
 def mean_yaw(seconds):
     """Average the unwrapped yaw over the next `seconds` (None if no IMU)."""
     samples, end = [], time.monotonic() + seconds
@@ -623,13 +630,17 @@ def servo_test(epoch):
         if not turn(angle, epoch):
             logger.info("servo test stopped")
             return
+        yaw_done = yaw_now()                    # right at servo_done (after the release)
         time.sleep(SERVO_SETTLE_S)
         yaw, std = mean_yaw(SERVO_AVG_S)
         if ref is None:
             ref = yaw
         row = {"step": i, "commanded_deg": angle, "commanded_change_deg": angle - 90,
                "yaw_change_deg": None if yaw is None or ref is None else round(yaw - ref, 2),
-               "yaw_std_deg": None if std is None else round(std, 3), "ts": round(time.time(), 3)}
+               "yaw_std_deg": None if std is None else round(std, 3),
+               # drift: how much the yaw moved between servo_done and the measurement
+               "drift_after_done_deg": None if yaw is None or yaw_done is None else round(yaw - yaw_done, 2),
+               "ts": round(time.time(), 3)}
         client.publish(SERVO_TEST_TOPIC, json.dumps(row), qos=1)
         logger.info(f"servo test: {row}")
     client.publish(SERVO_TEST_TOPIC, json.dumps({"done": True}), qos=1)
@@ -773,7 +784,7 @@ def servo_raw(angle):
         return
     ok = servo_done.wait(5.0)
     msg = (f"servo_raw: jumped {start} -> {angle} in one write"
-           + (f", released after {time.monotonic() - t:.1f} s" if ok else ", no servo_done within 5 s")
+           + (f", done after {time.monotonic() - t:.1f} s" if ok else ", no servo_done within 5 s")
            + (" (follow is on and may move it again)" if following() else ""))
     logger.info(msg)
     client.publish(REPLY_TOPIC, msg, qos=1)

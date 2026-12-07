@@ -84,7 +84,8 @@ def main():
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["step", "commanded_deg", "commanded_change_deg", "yaw_change_deg",
-                                          "error_vs_ideal_deg", "error_deg", "yaw_std_deg", "ts"])
+                                          "error_vs_ideal_deg", "error_deg", "yaw_std_deg",
+                                          "drift_after_done_deg", "ts"], extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
     print(f"\n{len(rows)} rows -> {args.out}" + ("" if finished else "  (test did not report done!)"))

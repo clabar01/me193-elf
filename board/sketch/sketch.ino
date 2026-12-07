@@ -9,11 +9,14 @@
 // 0..180, so the signal doesn't jitter (the Servo library's software pulses did).
 // Every move is ONE jump: the target is written once and the servo gets there at
 // its own speed, held SERVO_HOLD_BASE_MS + SERVO_HOLD_PER_60_MS per 60 degrees of
-// travel, then released (no pulses), and servo_done is reported. Tested on the
+// travel (time to arrive), then servo_done is reported, and it stays driven at
+// that angle until the next move or "stop": released, the elf sprang back 10-15
+// deg toward the center (measured 2026-12-07 with the servo test), and with
+// hardware pulses holding doesn't jitter. Tested on the
 // elf: even with jitter-free hardware pulses, eased stepping (a slightly new
 // target every 20 ms) still ticked the whole way, so the ticking is the servo
 // starting and stopping for each small step, not the signal; a single jump on
-// D2 was smooth. Released, it can't buzz and disturb the yaw.
+// D2 was smooth.
 // At boot it goes to 90 (centered) BEFORE the gyro bias is measured, so the
 // centering move can't spoil the bias; because where it starts is unknown, it
 // creeps there with short bursts of pulses (servoSoftStart) instead of jumping.
@@ -52,7 +55,7 @@
 //   Bridge.provide("servo_raw", angle)  debug: the same jump, but held a fixed
 //                                       SERVO_RAW_HOLD_MS, then servo_done like a move
 //   Bridge.notify("servo_done", angle)  the servo has reached its target (or stopped)
-//                                       and been released, so it is idle and still
+//                                       and settled; it stays driven at that angle
 //
 // Libraries: Arduino_RouterBridge, Adafruit MPU6050 (+ Adafruit Unified Sensor
 // and Adafruit BusIO). Arduino_LED_Matrix and the Zephyr PWM driver come with the
@@ -72,6 +75,7 @@ const char *imuBusName = "";
 const uint32_t I2C_SCAN_MS = 5000;
 const uint32_t I2C_HZ = 100000;
 const uint32_t SAMPLE_US = 10000;              // 100 Hz
+const float GYRO_RANGE_DPS = 2000.0f;          // must match setGyroRange below (servo jumps peaked at ~480 deg/s)
 const uint32_t CAL_MS = 2000;                  // gyro bias measurement at boot
 const float CAL_STILL_STD_DPS = 0.5f;          // above this, warn that it moved while calibrating
 const uint32_t YAW_NOTIFY_MS = 100;
@@ -261,6 +265,13 @@ volatile bool servoStopReq = false;
 bool servoHolding = false;                     // jumped, still driven until servoHoldMs
 uint32_t servoArrivedMs = 0;                   // when the jump was written
 uint32_t servoHoldMs = 0;                      // this jump's hold
+// Gyro during each jump (updateImu fills these while servoHolding), reported at servo_done.
+extern double yawDeg;
+float servoPeakGz = 0;                         // peak |gz| (deg/s, bias removed)
+uint16_t servoClipped = 0;                     // samples at >= 97% of GYRO_RANGE_DPS
+uint16_t servoSamples = 0;
+double servoYawAtJump = 0;
+int servoFrom = SERVO_HOME;
 
 // Pulse width for deg (0..180), or 0 = no pulses (released). The timer applies a
 // new width at the start of the next period, so no pulse is ever cut short.
@@ -321,6 +332,11 @@ void servo_raw(int angle) {
 
 // One write of angle, then hold for holdMs (the servo moves at its own speed).
 void servoJump(int angle, uint32_t holdMs) {
+  servoFrom = servoPos;
+  servoPeakGz = 0;
+  servoClipped = 0;
+  servoSamples = 0;
+  servoYawAtJump = yawDeg;
   servoPos = angle;
   servoWriteDeg(angle);
   servoHolding = true;
@@ -356,7 +372,7 @@ void updateServo() {
     int angle = servoJumpReq;
     servoJumpReq = -1;
     if (angle == servoPos && !servoHolding && !servoDriven) {
-      Bridge.notify("servo_done", servoPos);     // already there, released: nothing to do
+      Bridge.notify("servo_done", servoPos);     // already there, not driven: nothing to do
       return;
     }
     uint32_t travel = abs(angle - servoPos);
@@ -364,8 +380,12 @@ void updateServo() {
     return;
   }
   if (servoHolding && millis() - servoArrivedMs >= servoHoldMs) {
-    servoHolding = false;
-    servoRelease();
+    servoHolding = false;                        // arrived; keep driving it (hardware pulses don't jitter)
+    char line[128], dy[16];
+    fmtFixed(dy, sizeof(dy), (float)(yawDeg - servoYawAtJump), 1);
+    snprintf(line, sizeof(line), "servo: jump %d->%d, peak |gz| %d deg/s (range %d), %u of %u samples clipped, yaw change %s",
+             servoFrom, servoPos, (int)lroundf(servoPeakGz), (int)GYRO_RANGE_DPS, servoClipped, servoSamples, dy);
+    status(line);
     Bridge.notify("servo_done", servoPos);       // reported after the release
   }
 }
@@ -469,7 +489,7 @@ bool initSensor() {
   }
   imuWire->setClock(I2C_HZ);                     // after begin(), which may reset the bus clock
   mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
-  mpu.setGyroRange(MPU6050_RANGE_500_DEG);       // an elf being turned by hand, not running
+  mpu.setGyroRange(MPU6050_RANGE_2000_DEG);      // servo jumps reach ~480 deg/s: +-500 had no headroom
   mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
   return true;
 }
@@ -560,6 +580,11 @@ void updateImu() {
   }
 
   gzDps = gz - biasDps;
+  if (servoHolding) {                            // jump stats (see servoJump)
+    servoSamples++;
+    if (fabsf(gzDps) > servoPeakGz) servoPeakGz = fabsf(gzDps);
+    if (fabsf(gz) >= 0.97f * GYRO_RANGE_DPS) servoClipped++;
+  }
   if (haveLastSample) {
     float dt = (now - lastSampleUs) * 1e-6f;
     if (dt > 0 && dt < 0.1f) yawDeg += gzDps * dt;   // skip a long gap instead of guessing

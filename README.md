@@ -135,7 +135,8 @@ stays on the header I2C pins). The sketch drives it with the `Servo` library:
   pwm_set ok` (also 10 s later and on every `/servo_raw`).
 - **Every move is one jump:** `turn_to`, sweep and follow steps write the target once,
   and the servo gets there at its own speed. The sketch holds it 0.15 s + 0.25 s per
-  60° of travel (0.9 s for 180°), releases it (no pulses), then reports `servo_done`.
+  60° of travel (0.9 s for 180°), then reports `servo_done`, and keeps driving it at
+  that angle (released, the elf sprang back 10-15°; see the servo test below).
   Plans wait for that, and follow takes its next frame after it.
 - **Why jumps, tested on the elf:** with the Servo library (software pulses, D9), eased
   1° steps jittered the whole way, and a `/servo_raw` jump was clean except for a
@@ -164,6 +165,26 @@ First run (`results/servo_yaw.csv`, IMU on the disc on the horn): 0° measured -
 and 180° measured +83.4° (commanded -90 and +90 from center): gain 0.94, so the
 disc turns about 6% less than commanded (or the gyro under-reads). Back at 90 it was
 within 1.8° each time.
+
+With the elf assembled and single jumps that released the servo after each move,
+the run was much worse (2026-12-07): -90 measured -90.55 and +90 measured +72.6, back at
+90 it was -8.3° and -27.6° off, gain 0.907, and the yaw std was ~0.55 instead of ~0.01.
+Two causes were checked, with jump logging added to the sketch (each jump logs
+`servo: jump 90->0, peak |gz| ..., N of M samples clipped, yaw change ...`) and a
+`drift_after_done_deg` column in the test:
+
+- **Gyro saturation: not the cause.** Jumps peaked at 395-484°/s at ±500°/s full scale,
+  with no sample at the limit. The range is now ±2000°/s for headroom; the peaks were
+  the same, and the bias noise didn't change (std 0.028 vs 0.026°/s).
+- **The elf moving after the release: the cause.** Right after `servo_done` the yaw kept
+  moving by +14.6° (after the jump to 0) and -9.3° (after the jump to 180, still moving
+  while averaging): unpowered, the elf springs back toward the center. The servo is now
+  kept driven at its angle after a move. On hardware PWM, holding doesn't jitter.
+
+After the fix (`results/servo_yaw_hwpwm_hold.csv`): 0° measured -96.7° and 180° measured
++89.6°, back at 90 within 0.8°, drift after `servo_done` under 0.8°, yaw std 0.003-0.005,
+gain 1.035. The 0 side turns further than the 180 side. That's the servo itself with the
+500-2500 µs pulse range, which spans 8% more than the Servo library's 544-2400 µs.
 
 ### Guard mode
 
