@@ -136,7 +136,8 @@ elf, so x is relative to where it faces now). About once a second
 (FOLLOW_PERIOD_S), take a frame, pick the biggest person box and step the servo
 by TURN_SIGN * FOLLOW_K * (0.5 - x) * HFOV (vision.follow_step: half the
 offset per step, none while the person is within CENTER_BAND of the center,
-clamped to 0..180). After a step, wait for servo_done, FOLLOW_SETTLE_S more,
+clamped to 0..180). Each step is one servo jump. After it, wait for servo_done
+(sent after the servo is released), FOLLOW_SETTLE_S more,
 and drop FOLLOW_DROP_FRAMES frames, so the next decision uses a frame taken
 after the servo stopped. Every frame is published to look with "follow": true
 (target, servo, step, angle), and every step is logged ("follow: person
@@ -197,7 +198,8 @@ WARM_RETRY_S = 10.0
 HEARTBEAT_S = 10.0
 YAW_STALE_S = 2.0           # no imu_yaw for this long: yaw unknown
 SCROLL_STEP_S = 0.08        # must match SCROLL_STEP_MS in the sketch
-SERVO_DEG_PER_S = 50        # top speed, must match SERVO_MAX_DEG_PER_S in the sketch (moves ease in and out)
+SERVO_DEG_PER_S = 240       # the sketch holds a jump 0.15 s + 0.25 s per 60 deg; timeouts only
+SWEEP_PAUSE_S = 0.5         # sweep: pause at 0 and at 180 (after the servo is released)
 SERVO_SETTLE_S = 1.5        # servo test: wait after arriving before measuring
 SERVO_AVG_S = 0.5           # servo test: average the yaw over this long
 ALARM_TEXT = "PUT ME DOWN"
@@ -206,7 +208,7 @@ GUARD_FILE = Path(__file__).resolve().parent.parent / "data" / "guard.json"
 GUARD_OFF_WORDS = ("disarm", "guard off")   # exact fast paths, see on_message
 FOLLOW_S = 60.0             # follow mode stops by itself after this
 FOLLOW_PERIOD_S = 0.5       # at most one frame (and maybe one turn) per this; a turn makes it longer
-FOLLOW_SETTLE_S = 0.15      # after servo_done (sent 0.3 s after it arrives): before the next frame
+FOLLOW_SETTLE_S = 0.15      # after servo_done (sent after the jump's hold and release): before the next frame
 VIEW_FPS = 3                # live view frames per second (each is a YOLO frame)
 VIEW_PORT = liveview.PORT   # app.yaml publishes it
 FOLLOW_DROP_FRAMES = 4      # after a turn, frames thrown away (taken while it moved)
@@ -537,6 +539,16 @@ def cancelled(epoch):
     return cancel_epoch[0] != epoch
 
 
+def cancel_wait(seconds, epoch):
+    """Sleep up to seconds; True (early) if "stop" arrived."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cancelled(epoch):
+            return True
+        time.sleep(0.05)
+    return cancelled(epoch)
+
+
 def stop():
     cancel_epoch[0] += 1
     dropped = 0
@@ -624,8 +636,11 @@ def servo_test(epoch):
 
 
 def sweep(epoch):
+    """Jump to 0, pause, jump to 180, pause, jump to 90."""
     for angle in (0, 180, 90):
         if not turn(angle, epoch):
+            return
+        if angle != 90 and cancel_wait(SWEEP_PAUSE_S, epoch):
             return
 
 

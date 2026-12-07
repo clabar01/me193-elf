@@ -75,7 +75,7 @@ both import it.
   - `matrix_text(text)` scrolls text on the matrix.
   - `get_yaw()` reads the yaw.
   - `turn_to(angle)` turns the elf on its servo, 0 to 180 (90 is straight ahead).
-  - `sweep()` looks around: 0, then 180, then back to 90.
+  - `sweep()` looks around: jumps to 0, then 180 (a short pause at each), then back to 90.
   - `guard(mode)` turns guard mode `on` or `off` (below).
   - `look()` counts the people the webcam sees and says where they are (below).
   - `follow(mode)` turns the elf toward the nearest person, once a second, for 60 s.
@@ -124,19 +124,21 @@ stays on the header I2C pins). The sketch drives it with the `Servo` library:
 - **Centered at boot:** it goes to 90° before the gyro calibration (so the move can't
   spoil the bias), which is also the position to attach the horn in. Its starting
   position is unknown, so it creeps there with short bursts of pulses instead of jumping.
-- **Not driven while idle:** 300 ms after reaching its target it is detached, and the
-  next move re-attaches it at the same angle. This core makes the servo pulses in
-  software and they jitter when the board is busy, so a held servo quivers; idle, it
-  can't, and its buzz can't disturb the yaw. `servo_done` means "arrived and released".
-- **Smooth:** every move eases in and out. It speeds up at 150°/s² to at most 50°/s
-  and slows down the same way before the target. The position is updated on every
-  servo pulse (every 20 ms, the fastest a servo takes a new position), by at most 1°,
-  and by fractions of a degree while speeding up and slowing down (`writeMicroseconds`;
-  the Zephyr Servo library times pulses in 4 µs ticks, about 0.4°). A 10° follow step
-  takes about 0.45 s, 90 to 180 takes 2.1 s, and 0 to 180 takes 3.9 s. The old 3° jumps
-  at 90°/s were faster but jerkier; with at most 1° per 20 ms pulse, 50°/s is the top
-  speed. Angles stay 0..180 with 90 = forward.
-  The sketch tells Python when it arrives (`servo_done`), and the plan waits for that.
+- **Every move is one jump:** `turn_to`, `sweep` and follow steps all write the target
+  angle once, and the servo gets there at its own speed. The sketch holds it for
+  0.15 s + 0.25 s per 60° of travel (0.9 s for 180°), then releases (detaches) it, and
+  only then reports `servo_done`. Plans wait for that, and follow takes its next frame
+  after it. Angles stay 0..180 with 90 = forward.
+- **Why not easing:** this board's core makes the servo pulses in software, and their
+  timing jitters. The jitter shows whenever the servo is driven slowly or held still.
+  Tested on the elf with `/servo_raw` against eased moves: eased 1° steps (every 20 ms
+  pulse, at most 50°/s) jittered the whole way. A single jump was clean except for a
+  little jitter while holding at the end. So single jumps with a quick release are
+  smoother than easing on this board. Released, the servo can't quiver while idle,
+  and its buzz can't disturb the yaw.
+- **Sweep:** jump to 0, pause 0.5 s, jump to 180, pause 0.5 s, jump back to 90.
+- **Boot:** where the servo starts is unknown, so it still creeps to 90 gently, with
+  short bursts of pulses, before the gyro bias is measured.
 - **Clamped** to 0..180 in the sketch too, whatever Python sends.
 
 Commanded angle vs. measured yaw, for the writeup:
