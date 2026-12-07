@@ -167,7 +167,7 @@ disc turns about 6% less than commanded (or the gyro under-reads). Back at 90 it
 within 1.8° each time.
 
 With the elf assembled and single jumps that released the servo after each move,
-the run was much worse (2026-12-07): -90 measured -90.55 and +90 measured +72.6, back at
+the run was much worse (2026-12-07, `results/servo_yaw_jump_release.csv`): -90 measured -90.55 and +90 measured +72.6, back at
 90 it was -8.3° and -27.6° off, gain 0.907, and the yaw std was ~0.55 instead of ~0.01.
 Two causes were checked, with jump logging added to the sketch (each jump logs
 `servo: jump 90->0, peak |gz| ..., N of M samples clipped, yaw change ...`) and a
