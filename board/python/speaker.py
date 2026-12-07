@@ -91,3 +91,21 @@ class Speaker:
                     self._found_at = -1e9                   # look for the speaker again next time
             except (OSError, subprocess.SubprocessError) as e:
                 self.log(f"sound {name} not played: {e}")
+
+    def play_file(self, path, timeout=PLAY_TIMEOUT_S):
+        """Play a WAV now on the speaker, blocking (for the voice's own thread; the
+        alarm keeps using play()). True if it played."""
+        found = self.find()
+        if not found["connected"]:
+            return False
+        try:
+            r = self.run(["pw-play", "--target", found["node"], str(path)], env=self.env,
+                         timeout=timeout, capture_output=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            self.log(f"{Path(path).name} not played: {e}")
+            return False
+        if r.returncode:
+            self.log(f"{Path(path).name} not played: {r.stderr.decode(errors='replace').strip()[:200]}")
+            self._found_at = -1e9
+            return False
+        return True

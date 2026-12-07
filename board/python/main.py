@@ -120,6 +120,11 @@ alert); then it stays armed. Every trigger counts in naughty_count, which is in
 /status and kept in data/guard.json across restarts. "stop" doesn't touch guard
 mode. The alarm scrolls over whatever a plan is showing.
 
+Voice (voice.py): every reply (publish_reply: plan replies and refusals, and the
+fast paths' replies) is also spoken on the JBL by Piper TTS with an elf pitch,
+offline. Synthesis takes cpu_turn, so it never runs during the LLM or YOLO;
+"stop" drops lines not yet spoken. MQTT replies and the matrix are unchanged.
+
 Camera (vision.py): the webcam is mounted on the elf and turns with it. YOLO and the LLM never run at the same time: they
 take turns on cpu_turn (the LLM call holds it while generating; a YOLO frame
 holds it while it runs). A frame takes ~1 s for look (opening the camera
@@ -178,6 +183,7 @@ import planner
 import view as liveview
 import vision
 from speaker import Speaker
+from voice import ElfVoice
 
 logger = Logger("me193_elf")
 
@@ -267,7 +273,14 @@ recording = {"label": None, "end": 0.0, "t0": 0.0, "rows": []}   # used under `l
 eyes = vision.Eyes(log=logger.info)
 live = liveview.LiveView(port=VIEW_PORT, log=logger.info)
 view_state = {"stop": None}
-cpu_turn = threading.Lock()                     # LLM generation and YOLO take turns on this
+cpu_turn = threading.Lock()                     # LLM generation, YOLO and the voice take turns on this
+elf_voice = ElfVoice(speaker, cpu_turn, log=logger.info)    # loads Piper in the background
+
+
+def publish_reply(text, topic=None):
+    """Every reply: published to MQTT (as before) and also spoken on the JBL."""
+    client.publish(topic or REPLY_TOPIC, text, qos=1)
+    elf_voice.say(text)
 follow = {"stop": threading.Event(), "thread": None, "until": 0.0, "why": None}   # under follow_lock
 follow_lock = threading.Lock()
 
@@ -310,6 +323,7 @@ def status_dict(kind):
         "follow": {"on": f_left is not None, "seconds_left": None if f_left is None else round(f_left)},
         "camera": s["camera"],
         "view": {"on": live.on, "url": view_url() if live.on else None},
+        "voice": elf_voice.status(),
         "llm": {"url": LLM_URL, "ok": s["llm_ok"], "warm": s["llm_warm"],
                 "last_ms": s["llm_ms"], "last_timing": s["llm_timing"]},
         "client_id": CLIENT_ID,
@@ -415,21 +429,21 @@ def guard_on():
     """Arm guard mode. Returns True if the speaker is there, False if not (and
     replies so), None if refused because the elf is following."""
     if following():
-        client.publish(REPLY_TOPIC, "Not while following: say \"stop following\" first", qos=1)
+        publish_reply("Not while following: say \"stop following\" first")
         return None
     with lock:
         guardian.arm()
     found = speaker.find(fresh=True)
     publish_alert("armed", "guard on", audio_note(found))
     if not found["connected"]:
-        client.publish(REPLY_TOPIC, f"Guard on, but no sound: {found['error']}", qos=1)
+        publish_reply(f"Guard on, but no sound: {found['error']}")
     return found["connected"]
 
 
 def guard_on_reply():
     try:
         if guard_on():                              # else guard_on already replied
-            client.publish(REPLY_TOPIC, "guard on", qos=1)
+            publish_reply("guard on")
     except Exception as e:
         logger.error(f"guard on failed: {e}")
 
@@ -492,16 +506,16 @@ def on_message(client, userdata, msg):
             return
         elif exact in GUARD_OFF_WORDS:              # safety-critical: never the LLM
             guard_off(exact)
-            client.publish(REPLY_TOPIC, "disarmed", qos=1)
+            publish_reply("disarmed")
         elif exact in ("/view on", "/view off"):
             msg = view_on() if exact == "/view on" else view_off()
             logger.info(msg)
-            client.publish(REPLY_TOPIC, msg, qos=1)
+            publish_reply(msg)
         elif exact == "follow me":
             start_follow()
         elif exact == "stop following":
             if not stop_follow("stop following"):
-                client.publish(REPLY_TOPIC, "I wasn't following", qos=1)
+                publish_reply("I wasn't following")
         elif exact == "guard on":
             threading.Thread(target=guard_on_reply, daemon=True).start()   # pw-dump: off the MQTT thread
         elif RECORD_RE.match(text):
@@ -566,7 +580,8 @@ def stop():
             logger.warning(f"{fn} failed: {e}")
     servo_done.set()
     stop_follow("stop")
-    client.publish(REPLY_TOPIC, "stopped", qos=1)
+    elf_voice.clear()                       # drop replies still waiting to be spoken
+    publish_reply("stopped")
     logger.info(f"stop: plan cancelled, {dropped} queued command(s) dropped")
 
 
@@ -770,7 +785,7 @@ def people_text(res):
 def servo_raw(angle):
     """Debug: one jump to angle, no easing or steps (sketch servo_raw), then reply."""
     if not 0 <= angle <= 180:
-        client.publish(REPLY_TOPIC, "servo_raw: angle must be 0..180", qos=1)
+        publish_reply("servo_raw: angle must be 0..180")
         return
     with lock:
         start = elf["servo"]
@@ -780,20 +795,20 @@ def servo_raw(angle):
         Bridge.call("servo_raw", angle)
     except Exception as e:
         logger.error(f"servo_raw failed: {e}")
-        client.publish(REPLY_TOPIC, f"servo_raw failed: {e}", qos=1)
+        publish_reply(f"servo_raw failed: {e}")
         return
     ok = servo_done.wait(5.0)
     msg = (f"servo_raw: jumped {start} -> {angle} in one write"
            + (f", done after {time.monotonic() - t:.1f} s" if ok else ", no servo_done within 5 s")
            + (" (follow is on and may move it again)" if following() else ""))
     logger.info(msg)
-    client.publish(REPLY_TOPIC, msg, qos=1)
+    publish_reply(msg)
 
 
 def snapshot():
     """Debug: save one annotated frame on the board (never sent anywhere), reply in text."""
     if not cpu_turn.acquire(timeout=LLM_TIMEOUT_S):
-        client.publish(REPLY_TOPIC, "snapshot: the LLM kept me busy", qos=1)
+        publish_reply("snapshot: the LLM kept me busy")
         return
     try:
         res, frame = eyes.look(keep_open=camera_in_use(), with_frame=True)
@@ -803,7 +818,7 @@ def snapshot():
         del frame
     except Exception as e:                      # CameraError, disk full, ...
         logger.warning(f"snapshot failed: {e}")
-        client.publish(REPLY_TOPIC, f"snapshot failed: {e}", qos=1)
+        publish_reply(f"snapshot failed: {e}")
         return
     finally:
         cpu_turn.release()
@@ -813,7 +828,7 @@ def snapshot():
     seen = "; ".join(step_text(p) for p in res["people"]) or "no people"
     msg = f"snapshot saved on the board: snapshots/{path.name} (also latest.jpg). {seen}; servo now {servo}"
     logger.info(msg)
-    client.publish(REPLY_TOPIC, msg, qos=1)
+    publish_reply(msg)
 
 
 def following():
@@ -836,7 +851,7 @@ def start_follow():
                                                 daemon=True, name="follow")
             follow["thread"].start()
     msg = f"following for {FOLLOW_S:.0f} s" + (" (again)" if again else "") + (", guard off" if armed else "")
-    client.publish(REPLY_TOPIC, msg, qos=1)
+    publish_reply(msg)
     logger.info(msg)
 
 
@@ -921,7 +936,7 @@ def follow_loop(stop_ev):
     finally:
         if not live.on:
             eyes.close()
-    client.publish(REPLY_TOPIC, f"stopped following ({why})", qos=1)
+    publish_reply(f"stopped following ({why})")
     logger.info(f"follow ended: {why}, {frames} frames, {turns} turns")
 
 
@@ -956,7 +971,7 @@ def run_plan(plan, epoch):
             if step["mode"] == "on":
                 start_follow()
             elif not stop_follow("follow off"):
-                client.publish(REPLY_TOPIC, "I wasn't following", qos=1)
+                publish_reply("I wasn't following")
         elif skill == "reply":
             text = step["text"]
             if "yaw" in step["include"]:
@@ -964,9 +979,9 @@ def run_plan(plan, epoch):
                 text = f"{text} {yaw} deg" if yaw is not None else f"{text} unknown (no IMU)"
             if "people" in step["include"]:
                 text = f"{text} {people_text(seen)}"
-            client.publish(step["topic"], text.strip(), qos=1)
+            publish_reply(text.strip(), step["topic"])
         elif skill == "refuse":
-            client.publish(REPLY_TOPIC, f"Sorry, {step['reason']}", qos=1)
+            publish_reply(f"Sorry, {step['reason']}")
 
 
 def timing_line(info):
@@ -1042,7 +1057,7 @@ def worker():
                 seen = look_now()
                 if seen is not None:
                     publish_look(seen)
-                client.publish(REPLY_TOPIC, f"I see {people_text(seen)}", qos=1)
+                publish_reply(f"I see {people_text(seen)}")
             else:
                 handle(text)
         except Exception as e:      # one bad command must not stop the elf

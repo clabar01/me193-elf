@@ -367,6 +367,46 @@ then takes about a quarter of a second of each follow step (about 0.6 s with the
 A `look` also opens the camera and waits 1 s for its exposure, so it takes about
 1.3 s in total. Follow keeps the camera open.
 
+### Voice
+
+Every MQTT reply the elf sends is also spoken on the JBL, fully offline. That covers plan
+replies and refusals, and the fast paths' replies ("disarmed", "following for 60 s",
+"stopped"). The MQTT replies and the matrix are unchanged. `board/python/voice.py`:
+
+- **Piper TTS** (`piper-tts` 1.9.0 in the app's venv, from `requirements.txt`, with its own
+  espeak-ng phonemizer data) and the small `en_US-amy-low` voice (16 kHz, 63 MB, in
+  `board/python/models/piper/`, not in git; download `en_US-amy-low.onnx` and
+  `.onnx.json` from huggingface.co/rhasspy/piper-voices, `en/en_US/amy/low`).
+  `deploy_board.sh` copies it when the board's copy is missing or a different size.
+- **Elf voice:** Piper speaks slower (`length_scale` 1.26), and the WAV is labelled 1.45x
+  its real sample rate, so PipeWire's resampler plays it 1.45x higher and faster: +6.4
+  semitones at 1.15x the normal speed. sox isn't in the App Lab container, and the
+  container can't apt-install, so the pitch shift is done this way instead.
+- **Same audio path as the guard alarm:** `pw-play` through the host's PipeWire to the
+  Bluetooth speaker (`speaker.py`). With no speaker connected, nothing is synthesized.
+- **Never at the same time as the LLM:** synthesis takes `cpu_turn`, the lock the LLM
+  holds while generating and YOLO holds per frame. A reply is spoken after its plan's LLM
+  call has finished, and the next command's LLM call waits for at most one sentence.
+  Playback doesn't hold the lock. `stop` drops lines not yet spoken; at most 4 wait.
+- Replies are tidied for speech: "60 s" becomes "60 seconds", "deg" becomes "degrees",
+  and a URL becomes "the link in my reply".
+
+**Synthesis time on the board** (`tools/tts_timing.py`, `results/tts_timing.md`, the elf
+idle, 5 runs after a warm-up):
+
+| reply | synthesis (median) | speech as played |
+| --- | --- | --- |
+| I am done | 419 ms | 0.79 s |
+| My yaw is 42.3 | 923 ms | 1.96 s |
+| I see 2 people: left, center | 1043 ms | 2.16 s |
+| Sorry, I can only look from 0 to 180 | 1532 ms | 3.05 s |
+
+So synthesis takes about half as long as the speech. A reply starts about 0.4-1.5 s after it is
+published, on top of the ~3.3 s LLM command. Loading the voice takes ~14 s, once, in the
+background at startup. The CPU matters: with the live view on (YOLO at 3 fps), the same
+replies took about 3.5x as long (1.5-5.4 s). espeak-ng was the planned fallback if Piper
+had been too slow; it wasn't needed (and isn't installed).
+
 ### Speed on the board
 
 AirFour reads 16 tok/s and writes 10.4 tok/s with Qwen 0.5B (Llama 1B: 6.9 and 3.9), so:
@@ -400,6 +440,7 @@ address, and it can't be reached from Wi-Fi. Set `ELF_LLM_URL` to override.
 python tests/test_planner.py                  # validator, offline
 python tests/test_guard.py                    # guard logic and speaker lookup, offline
 python tests/test_vision.py                   # camera geometry (left/center/right, angles), offline
+python tests/test_voice.py                    # voice: text tidying, CPU lock, pitch, stop, offline
 llama-server -m models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 8081 -np 1 &
 python tools/run_tests.py --label qwen2.5-0.5b --board-rates 16,10.4
 python tools/run_tests.py --label llama3.2-1b  --board-rates 6.9,3.9   # after restarting with Llama

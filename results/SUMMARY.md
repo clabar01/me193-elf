@@ -204,6 +204,27 @@ the same time. On the board's live view, YOLO measured 235 ms per frame and the
 feed ran at 2.7 fps. A `look` also opens the camera and waits 1 s for its exposure, so it
 takes about 1.3 s in all.
 
+## Elf voice (Piper TTS) on the board
+
+Added after the final demo (tag `final-demo` is the demo without a voice). Piper 1.9.0,
+`en_US-amy-low` (16 kHz, 63 MB), `length_scale` 1.26, played 1.45x higher and faster.
+onnxruntime on 4 cores, the elf idle, 5 runs per reply after a warm-up, 2026-12-07
+(`results/tts_timing.md`, `results/tts_timing.json`):
+
+| reply | chars | synthesis (median) | min | max | speech as played | synthesis / speech |
+| --- | --- | --- | --- | --- | --- | --- |
+| I am done | 9 | 419 ms | 411 | 431 | 0.79 s | 0.53 |
+| My yaw is 42.3 | 14 | 923 ms | 895 | 955 | 1.96 s | 0.47 |
+| I see 2 people: left, center | 28 | 1043 ms | 1010 | 1079 | 2.16 s | 0.48 |
+| Sorry, I can only look from 0 to 180 | 36 | 1532 ms | 1457 | 1576 | 3.05 s | 0.50 |
+| following for 60 seconds | 24 | 813 ms | 802 | 999 | 1.63 s | 0.50 |
+
+Loading the voice: 13.8 s, once, in the background at startup. In a first trial run on a
+busy board (the live view running YOLO at 3 fps), the same replies took 1.5-5.4 s, about
+3.5x longer. That's why synthesis takes the same CPU lock as the LLM and YOLO. In the app,
+"I am done" was synthesized in 447 ms, starting after the LLM call and the matrix scroll
+had finished.
+
 ## Follow tuning
 
 The camera is on the elf and turns with it, so follow is a closed loop of relative steps:
@@ -272,5 +293,8 @@ checks this for both sides and for real fields of view of 40-78°.
   gyro calibration after boot.
 - **Yaw is integrated from the gyro only.** There is no magnetometer, so it drifts slowly
   over long periods and restarts at 0 on every boot.
+- **The voice adds delay.** A reply is heard 0.4-1.5 s after it is published (more on a
+  busy board). Long replies are cut at 160 characters, and at most 4 lines wait to be
+  spoken. If the speaker is off, replies are silent: there is no other way to hear them.
 - **The app log is damaged** after a power cut (a null byte), so `docker logs` can only
   read the recent tail.
