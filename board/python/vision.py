@@ -25,12 +25,18 @@ relative to where the elf faces now, not in the room; so follow is a closed
 loop of small relative steps (follow_step):
     new_angle = servo + TURN_SIGN * FOLLOW_K * (0.5 - x) * HFOV_DEG
 clamped to 0..180, and no step at all while |x - 0.5| < CENTER_BAND. FOLLOW_K
-(0.5) only goes half way per step, so it doesn't overshoot (the angle per pixel
-is approximate, and the person may move); the next frame corrects the rest.
-TURN_SIGN = +1 from the real elf: "turn to 150" turns it to the left as seen from
-behind the camera, so a person on the left of the picture (x < 0.5) must
-increase the angle. (An earlier absolute mapping, angle = 90 + bearing, assumed
-a camera fixed on the base and sent the elf back to 90 once it faced you.)
+(0.6) goes a bit over half way per step, so it never overshoots unless the
+camera's real field of view is under FOLLOW_K * HFOV_DEG = 36 deg (webcams are
+~55-78); the next frame corrects the rest. With single-jump moves a step costs
+only ~0.6 s (YOLO, jump, settle), so a person 25 deg off is centered in about
+3 steps. CENTER_BAND 0.06 = within ~3.6 deg of the center line; the smallest
+step outside it is ~2 deg, still a clean jump.
+TURN_SIGN = -1 from the real elf (2026-12-07, after the servo swap): with +1, a
+person on the left of the picture made the elf turn so they left the frame, so
+a person on the left (x < 0.5) now DEcreases the angle. (+1 had matched "turn to
+150 turns left" with the earlier servo. An earlier absolute mapping, angle = 90
++ bearing, assumed a camera fixed on the base and sent the elf back to 90 once
+it faced you.)
 
 Debug snapshot (main.py "/snapshot"): draw() puts the person boxes, each one's
 x and the step follow would take from the current servo angle, and the center
@@ -60,9 +66,9 @@ PERSON = 0                  # COCO class id
 WIDTH, HEIGHT = 640, 480    # camera frame
 SETTLE_S = 1.0              # after opening: let auto exposure settle
 HFOV_DEG = 60.0             # webcam's horizontal field of view (check it: README)
-TURN_SIGN = +1              # +1: person on the left of the picture -> bigger angle (tested on the elf, see above)
-FOLLOW_K = 0.5              # fraction of the person's offset turned per step
-CENTER_BAND = 0.08          # |x - 0.5| below this: centered, don't move
+TURN_SIGN = -1              # -1: person on the left of the picture -> smaller angle (tested on the elf, see above)
+FOLLOW_K = 0.6              # fraction of the person's offset turned per step
+CENTER_BAND = 0.06          # |x - 0.5| below this: centered, don't move (~3.6 deg)
 SNAPSHOT_DIR = Path(__file__).resolve().parent.parent / "snapshots"    # on the board: ~/ArduinoApps/me193_elf/snapshots
 SNAPSHOT_KEEP = 20          # older snapshots are deleted
 THREADS = 4                 # onnxruntime threads (all 4 cores; YOLO never runs while the LLM generates)

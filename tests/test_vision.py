@@ -16,26 +16,36 @@ def test_where():
 
 
 def test_follow_step():
-    assert vision.TURN_SIGN == 1                                    # "turn to 150" turns the elf left
-    assert vision.follow_step(0.2, 90) == (99, 9.0)                 # left of the picture -> bigger angle
+    assert vision.TURN_SIGN == -1                                   # set on the real elf (after the servo swap)
+    new, step = vision.follow_step(0.2, 90)
+    assert new == 79 and abs(step + 10.8) < 1e-9                    # left of the picture -> smaller angle
     new, step = vision.follow_step(0.8, 90)
-    assert new == 81 and abs(step + 9.0) < 1e-9                     # 0.5 * -0.3 * 60
+    assert new == 101 and abs(step - 10.8) < 1e-9                   # -1 * 0.6 * -0.3 * 60
     assert vision.follow_step(0.5, 120) == (120, 0.0)               # centered: no step
-    assert vision.follow_step(0.43, 120) == (120, 0.0)              # inside the center band
-    assert vision.follow_step(0.4, 120)[1] > 0                      # just outside it
-    assert vision.follow_step(0.0, 175) == (180, 15.0)              # clamped
-    assert vision.follow_step(1.0, 3)[0] == 0
+    assert vision.follow_step(0.45, 120) == (120, 0.0)              # inside the center band
+    assert vision.follow_step(0.43, 120)[1] < 0                     # just outside it
+    assert vision.follow_step(1.0, 175)[0] == 180                   # clamped
+    assert vision.follow_step(0.0, 3)[0] == 0
+    assert vision.follow_step(0.2, 90, sign=1)[0] == 101            # the sign is the only difference
 
 
 def test_follow_converges_without_overshoot():
-    """Simulated elf: a person 30 deg to the left (camera turns with the elf)."""
-    person, servo, hfov = 120.0, 90, vision.HFOV_DEG
-    for _ in range(10):
-        x = 0.5 - (person - servo) / hfov                           # where they appear in the picture
-        new, _ = vision.follow_step(x, servo)
-        assert servo <= new <= person                               # always toward them, never past
-        servo = new
-    assert abs(person - servo) <= vision.CENTER_BAND * hfov         # ends inside the band
+    """Simulated elf (the camera turns with it): people 30 deg off either way, and a
+    real field of view from 40 to 78 deg while follow assumes HFOV_DEG."""
+    s = vision.TURN_SIGN
+    for true_hfov in (40, 60, 78):
+        for person in (60.0, 120.0):
+            servo = 90
+            for n in range(12):
+                x = 0.5 + s * (servo - person) / true_hfov          # where they appear in the picture
+                new, step = vision.follow_step(x, servo)
+                lo, hi = sorted((servo, person))
+                assert lo - 1 <= new <= hi + 1, (true_hfov, person, n, servo, new)   # toward them, never past
+                if step == 0:
+                    break
+                servo = new
+            assert n <= 5, (true_hfov, person, n)                   # centered within a few steps
+            assert abs(0.5 + s * (servo - person) / true_hfov - 0.5) < vision.CENTER_BAND + 0.01
 
 
 def test_snapshot_drawn_and_saved(tmp_path=None):

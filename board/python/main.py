@@ -134,7 +134,7 @@ while following, the page shows follow's own frames with its decision instead
 Follow mode: a closed loop of small relative steps (the camera turns with the
 elf, so x is relative to where it faces now). About once a second
 (FOLLOW_PERIOD_S), take a frame, pick the biggest person box and step the servo
-by TURN_SIGN * FOLLOW_K * (0.5 - x) * HFOV (vision.follow_step: half the
+by TURN_SIGN * FOLLOW_K * (0.5 - x) * HFOV (vision.follow_step: 0.6 of the
 offset per step, none while the person is within CENTER_BAND of the center,
 clamped to 0..180). Each step is one servo jump. After it, wait for servo_done
 (sent after the servo is released), FOLLOW_SETTLE_S more,

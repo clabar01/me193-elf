@@ -273,17 +273,20 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
   picture is relative to where the elf faces now. Follow is therefore a closed loop
   of small relative steps. Up to twice a second it takes a frame, picks the biggest
   person box (probably the nearest person), and turns to
-  `servo + TURN_SIGN * K * (0.5 - x) * HFOV`, clamped to 0..180. K is 0.5, so each step
-  goes only half way and doesn't overshoot; the next frame corrects the rest.
-  It doesn't move while the person is within 0.08 of the center. After each step it
-  waits for `servo_done` (sent 0.3 s after the eased move arrives), plus 0.15 s, and
-  throws away the buffered frames, so the next decision uses a frame taken after the
-  servo stopped. Steps are small and eased, so following looks smooth without moving
-  while the camera is deciding.
-  `TURN_SIGN = +1` was set on the real elf: "turn to 150" turns it to the left as seen
-  from behind the camera, so a person on the left of the picture (x < 0.5) increases
-  the angle. `HFOV_DEG` is 60, a typical webcam, until it is measured; with K = 0.5
-  that only sets the step size. The first version mapped x to an absolute angle
+  `servo + TURN_SIGN * K * (0.5 - x) * HFOV`, clamped to 0..180. K is 0.6, so each step
+  goes a bit over half way. It can't overshoot unless the camera's real field of view
+  is under 36° (webcams are about 55-78°); the next frame corrects the rest.
+  It doesn't move while the person is within 0.06 of the center (about 3.6°), so the
+  goal is to keep you on the camera's center line. Each step is one servo jump. After
+  it, follow waits for `servo_done` (sent after the servo is released), plus 0.15 s,
+  and throws away the buffered frames, so the next decision uses a frame taken
+  after the servo stopped. A step takes about 0.6 s in all, so someone 25° off center
+  is centered in about 3 steps.
+  `TURN_SIGN = -1` was set on the real elf after the servo swap: with +1, a person
+  on the left of the picture made the elf turn so they left the frame, so a person on
+  the left (x < 0.5) now decreases the angle. (+1 had matched "turn to 150 turns left"
+  with the earlier servo.) `HFOV_DEG` is 60, a typical webcam, until it is measured;
+  it only sets the step size. The first version mapped x to an absolute angle
   (`90 + bearing`) as if the camera were fixed on the base, so once the elf faced you,
   you were centered and it turned back to 90.
 - **When follow ends:** after 60 s, on `stop following`, `follow(off)`, `stop`, or a
