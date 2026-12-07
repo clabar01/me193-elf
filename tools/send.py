@@ -2,8 +2,9 @@
 
 Publishes to ME193/q/ceci/cmd on test.mosquitto.org (WebSockets, port 8080, the
 same broker the board uses) and prints every message on ME193/q/ceci/reply,
-ME193/q/ceci/status and ME193/q/ceci/plan (each LLM plan, with its time split
-into prompt reading and plan writing) until --wait seconds have passed. The
+ME193/q/ceci/status, ME193/q/ceci/plan (each LLM plan, with its time split
+into prompt reading and plan writing), ME193/q/ceci/look (what the camera saw) and
+ME193/q/ceci/alert (guard mode) until --wait seconds have passed. The
 retained status (the last heartbeat, or "offline") is printed first, marked
 [retained].
 
@@ -28,13 +29,13 @@ def main():
     ap = argparse.ArgumentParser(description="Send a command to the elf and print the replies.")
     ap.add_argument("message", nargs="?", help="command text, e.g. hi or /status")
     ap.add_argument("--wait", type=float, default=10.0, help="seconds to listen after sending (default 10)")
-    ap.add_argument("--listen", action="store_true", help="don't send, just print reply/status/plan until Ctrl-C")
+    ap.add_argument("--listen", action="store_true", help="don't send, just print reply/status/plan/look/alert until Ctrl-C")
     ap.add_argument("--prefix", default="ME193/q/ceci", help="topic prefix (default ME193/q/ceci)")
     args = ap.parse_args()
     if not args.listen and args.message is None:
         ap.error("give a message, or --listen")
 
-    cmd_topic, watch = f"{args.prefix}/cmd", [f"{args.prefix}/{t}" for t in ("reply", "status", "plan")]
+    cmd_topic, watch = f"{args.prefix}/cmd", [f"{args.prefix}/{t}" for t in ("reply", "status", "plan", "look", "alert")]
     t0 = time.monotonic()
     subscribed = threading.Event()
 
