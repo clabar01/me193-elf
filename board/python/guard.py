@@ -27,11 +27,11 @@ normal sweep and sitting still produce and what pickups and shakes produce).
 """
 import math
 
-TILT_DEG = 20.0         # from the request; checked against the recorded pickups
-ADEV_G = 0.30           # PROVISIONAL until set from results/guard_motion.csv
-GXY_DPS = 60.0          # PROVISIONAL until set from results/guard_motion.csv
-STILL_ADEV_G = 0.05     # PROVISIONAL: "still" when set back down
-STILL_GXY_DPS = 8.0     # PROVISIONAL
+TILT_DEG = 20.0         # from the request; normal 0.7 deg, pickups 14-34 (the gyro catches the 14)
+ADEV_G = 0.06           # still/sweep peak 0.028 g; moderate shakes 0.08-0.12, pickups 0.65-0.97
+GXY_DPS = 12.0          # still/sweep peak 4.5 deg/s; lightest shake 15.9, pickups 125-143
+STILL_ADEV_G = 0.05     # "still" when set back down: still take peaks 0.025 g (2x)
+STILL_GXY_DPS = 8.0     # still take peaks 2.6 deg/s (3x)
 SETTLE_S = 0.5          # ignore this long after the servo stops
 REF_S = 0.5             # average this long after arming for the reference tilt
 STILL_S = 5.0           # set down and still this long: the alarm stops

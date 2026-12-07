@@ -159,7 +159,7 @@ plan such as "guard the desk"), the elf watches for being picked up, tilted or s
   So `guard.py` ignores everything while the servo moves and for 0.5 s after.
 - **Triggers** (any one): tilt more than 20° from where it was when armed; |accel|
   more than `ADEV_G` from 1 g; x/y rotation faster than `GXY_DPS`. The thresholds are
-  set from recorded data (below).
+  set from recorded data (below): 20 deg, 0.06 g, 12 deg/s.
 - **Alarm:** "PUT ME DOWN" scrolls on the matrix, the JBL plays a siren and
   "Hey! Put me down!" (`board/python/sounds/alarm.wav`, made by `tools/make_sounds.py`),
   and a timestamped alert goes to `ME193/q/ceci/alert`:
@@ -188,6 +188,23 @@ python tools/guard_thresholds.py --md results/guard_thresholds.md
 threshold half-way (on a log scale) between the largest normal value (still, sweep)
 and the smallest value from the kind of event it separates best. It then checks that
 every pickup and shake take would be caught.
+
+**Recorded thresholds (elf assembled, IMU inside, 2026-12-06):**
+
+| feature | still / sweep (max) | pickups (2) | shakes (4 events) | threshold |
+| --- | --- | --- | --- | --- |
+| tilt from armed position | 0.3 / 0.7 deg | 34, 14 deg | 10-23 deg | 20 deg |
+| x/y rotation peak | 2.6 / 4.5 deg/s | 143, 125 deg/s | 16-79 deg/s | 12 deg/s |
+| distance of \|accel\| from 1 g | 0.025 / 0.028 g | 0.65, 0.97 g | 0.05-0.36 g | 0.06 g |
+
+The servo barely shakes the elf: the 0.5 s after each sweep stop peaked at 2.6 deg/s
+and 0.024 g. The thresholds are not the half-way values the script prints, because those
+are computed from each take's peak. Within the shake take, the lightest shake reached
+only 15.9 deg/s and 0.051 g, so the rotation threshold sits between it and normal (12
+deg/s, 2.7x the sweep). One pickup tilted only 14 deg, under the requested 20, but
+rotation and jolt caught it. Replaying the takes through `guard.py` gives no triggers on
+still or sweep, and a trigger at the first event of each pickup and shake take.
+Everyday bumps to the desk weren't recorded. If they set it off, raise `GXY_DPS` first.
 
 ### Speed on the board
 
