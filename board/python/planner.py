@@ -26,13 +26,22 @@ Skills:
     turn_to(angle)               turn the elf (servo) to angle, 0..180 (90 = centered)
     sweep()                      look around: 0 -> 180 -> back to 90
     guard(mode)                  "on": alarm if someone picks the elf up; "off": stop
+    look()                       count the people the webcam sees and where (left /
+                                 center / right); a reply after it gets "people"
+    follow(mode)                 "on": turn to face the nearest person, once a second,
+                                 for 60 s; "off": stop
     reply(topic, text, include)  publish text to topic; include ["yaw"] appends
-                                 the yaw ("My yaw is 12.3 deg"). All optional:
-                                 topic defaults to DEFAULT_TOPIC, include to [],
-                                 text to "I am done" ("My yaw is" with yaw)
+                                 the yaw ("My yaw is 12.3 deg"), ["people"] what
+                                 look() saw ("I see 2 people: left, center"). All
+                                 optional: topic defaults to DEFAULT_TOPIC, include
+                                 to [], text to "I am done" ("My yaw is" with yaw,
+                                 "I see" with people)
     refuse(reason)               anything the elf can't or shouldn't do
 A plan without a reply gets the default one at the end ("I am done", or the
-yaw if the plan read it), so the model never has to write it.
+yaw or the people if the plan read them), so the model never has to write it.
+The model never writes "people" either: validate() adds it to every reply after
+a look, so "count the people and send it to topic lab" only needs
+look + reply(topic).
 
 SAFETY RULE: a command that contains an angle outside 0..180, or the phrase
 "spin around", is refused ("I can only look from 0 to 180") whatever plan the
@@ -51,6 +60,8 @@ plan into one refusal (never half-do a command):
     - turn_to angles 0..180 only (anything else: "I can only look from 0 to 180")
     - topics only letters, digits, / _ - (no MQTT wildcards)
     - refuse mixed with other steps
+    - a reply that exactly repeats an earlier one is dropped (the model sometimes
+      writes the same reply three times)
 and, given the command:
     - text must be words from the command, so the elf never shows or sends
       something it made up (the default texts are fine)
@@ -67,14 +78,15 @@ import urllib.request
 DEFAULT_TOPIC = "ME193/q/ceci/reply"
 DEFAULT_TEXT = "I am done"
 DEFAULT_YAW_TEXT = "My yaw is"
+DEFAULT_PEOPLE_TEXT = "I see"
 MAX_TEXT = 40               # matrix_text and reply text
 MAX_GEN_TEXT = 80           # what the grammar lets the model write; longer is cut, then refused
 MAX_REASON = 40             # refusal reasons are only generated, never checked, so keep them short
 MAX_STEPS = 4
-INCLUDES = ("yaw",)
+INCLUDES = ("yaw", "people")
 SERVO_MIN, SERVO_MAX = 0, 180
 RANGE_REASON = "I can only look from 0 to 180"
-GUARD_MODES = ("on", "off")
+GUARD_MODES = ("on", "off")      # also follow's modes
 TURN_WORDS_RE = re.compile(r"\b(turn|turns|turning|rotate|rotates|rotating|face|facing|spin|spins|spinning|"
                            r"look|looking|point|pointing|swivel|pivot|angle|heading)\b", re.I)
 NUMBER_RE = re.compile(r"(?<![\w.])([-+\u2212]?\d+(?:\.\d+)?)\s*(°|deg\b|degs\b|degrees?\b)?", re.I)
@@ -88,6 +100,8 @@ get_yaw(): read the elf's heading (yaw).
 turn_to(angle): turn the elf to an angle from 0 to 180. 90 is straight ahead.
 sweep(): look around, from 0 to 180 and back to 90.
 guard(mode): "on" to guard the desk (alarm if someone picks the elf up), "off" to stop guarding.
+look(): use the camera to see how many people are there and where.
+follow(mode): "on" to keep turning toward a person for a minute, "off" to stop following.
 reply(topic,text,include): send a message. Give topic only if the user names one, text only if the user gives it. include ["yaw"] adds the yaw.
 refuse(reason): everything else, like weather, news, questions, driving, walking, buying, devices, math, nonsense.
 Do every part of the command, in order. The text is the user's words without the command verb. The elf says "I am done" by itself at the end."""
@@ -111,6 +125,7 @@ EXAMPLES = [
     ("turn to 45, then show Yo", '[{"skill":"turn_to","angle":45},{"skill":"matrix_text","text":"Yo"}]'),
     ("look around", '[{"skill":"sweep"}]'),
     ("guard the desk", '[{"skill":"guard","mode":"on"}]'),
+    ("is anyone there?", '[{"skill":"look"}]'),
     ("face 200 degrees", '[{"skill":"turn_to","angle":200}]'),     # validate() refuses it
     ("switch on the fan", '[{"skill":"refuse","reason":"I can\'t control devices"}]'),
     ("blorp zib", '[{"skill":"refuse","reason":"I don\'t understand"}]'),
@@ -120,12 +135,14 @@ EXAMPLES = [
 # no whitespace anywhere, keys in a fixed order, optional reply fields.
 PLAN_GRAMMAR = r"""
 root    ::= "[" step ("," step){0,%(more)d} "]"
-step    ::= show | yaw | turn | sweep | guard | reply | refuse
+step    ::= show | yaw | turn | sweep | guard | look | follow | reply | refuse
 show    ::= "{\"skill\":\"matrix_text\",\"text\":" text "}"
 yaw     ::= "{\"skill\":\"get_yaw\"}"
 turn    ::= "{\"skill\":\"turn_to\",\"angle\":" angle "}"
 sweep   ::= "{\"skill\":\"sweep\"}"
 guard   ::= "{\"skill\":\"guard\",\"mode\":\"" ("on" | "off") "\"}"
+look    ::= "{\"skill\":\"look\"}"
+follow  ::= "{\"skill\":\"follow\",\"mode\":\"" ("on" | "off") "\"}"
 angle   ::= "-"? [0-9]{1,4}
 reply   ::= "{\"skill\":\"reply\"" ("," "\"topic\":" topic)? ("," "\"text\":" text)? ("," "\"include\":[\"yaw\"]")? "}"
 refuse  ::= "{\"skill\":\"refuse\",\"reason\":" reason "}"
@@ -282,9 +299,12 @@ def _check_step(step):
     elif skill == "sweep":
         if args:
             return "sweep takes no arguments"
-    elif skill == "guard":
+    elif skill in ("guard", "follow"):
         if set(args) != {"mode"} or args["mode"] not in GUARD_MODES:
-            return "guard takes mode on or off"
+            return f"{skill} takes mode on or off"
+    elif skill == "look":
+        if args:
+            return "look takes no arguments"
     elif skill == "refuse":
         if set(args) != {"reason"} or not isinstance(args["reason"], str):
             return "refuse takes only reason"
@@ -342,17 +362,20 @@ def validate(raw, command=None):
     for t in named:
         if not TOPIC_RE.match(t):
             return refusal("topic may only use letters, numbers, / _ -")
-    clean = []
+    clean, looked = [], False
     for s in steps:
         s = dict(s)
+        looked = looked or s["skill"] == "look"
         if s["skill"] == "reply":
             s["topic"] = s.get("topic") or DEFAULT_TOPIC
             if command is not None and s["topic"] != DEFAULT_TOPIC and s["topic"] not in named:
                 s["topic"] = DEFAULT_TOPIC          # the model made it up
-            s["include"] = list(dict.fromkeys(s.get("include", [])))
+            s["include"] = list(dict.fromkeys(s.get("include", []) + (["people"] if looked else [])))
             if not str(s.get("text", "")).strip():
-                s["text"] = DEFAULT_YAW_TEXT if "yaw" in s["include"] else DEFAULT_TEXT
-        if command is not None and s.get("text") not in (None, DEFAULT_TEXT, DEFAULT_YAW_TEXT) \
+                s["text"] = (DEFAULT_PEOPLE_TEXT if "people" in s["include"] else
+                             DEFAULT_YAW_TEXT if "yaw" in s["include"] else DEFAULT_TEXT)
+        if command is not None and s.get("text") not in (None, DEFAULT_TEXT, DEFAULT_YAW_TEXT,
+                                                         DEFAULT_PEOPLE_TEXT) \
                 and not _from_command(s["text"], command):
             return refusal("I can only use words you give me")
         clean.append(s)
@@ -363,10 +386,16 @@ def validate(raw, command=None):
         if s["skill"] == "reply" and "yaw" in s["include"] and not any(f["skill"] == "get_yaw" for f in fixed):
             fixed.append({"skill": "get_yaw"})
         fixed.append(s)
-    clean = fixed
+    clean = []
+    for s in fixed:                                 # a reply repeating an earlier one, exactly: drop it
+        if not (s["skill"] == "reply" and s in clean):
+            clean.append(s)
     if clean[-1]["skill"] != "reply":
         if any(s["skill"] == "reply" for s in clean):
             pass                                    # it already replied; don't add a second one
+        elif looked:
+            clean.append({"skill": "reply", "topic": DEFAULT_TOPIC, "text": DEFAULT_PEOPLE_TEXT,
+                          "include": ["people"]})
         elif any(s["skill"] == "get_yaw" for s in clean):
             clean.append({"skill": "reply", "topic": DEFAULT_TOPIC, "text": DEFAULT_YAW_TEXT, "include": ["yaw"]})
         else:

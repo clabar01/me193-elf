@@ -41,6 +41,11 @@ Fast paths (answered at once, never sent to the LLM):
                            {"done": true, "label", "n"}. Runs beside any plan, so
                            "/sweep" can run during a recording.
     exactly "/sweep"     -> (queued, no LLM) the sweep skill, for recording a normal sweep
+    exactly "/look"      -> (queued, no LLM) the look skill: publish to look, reply with
+                           the people
+    "follow me"          -> follow mode on for FOLLOW_S (again: the 60 s restart)
+    "stop following"     -> follow mode off ("stop" ends it too)
+                           (follow me / stop following: exact like the guard words)
 Everything else goes, one command at a time, to llama-server (ELF_LLM_URL,
 /completion with a JSON schema, temperature 0, cache_prompt) for a plan
 (planner.py), which is validated and then executed step by step:
@@ -49,7 +54,12 @@ Everything else goes, one command at a time, to llama-server (ELF_LLM_URL,
     turn_to(angle)      turn the servo (and the elf), wait until it gets there
     sweep()             turn to 0, then 180, then back to 90
     guard(mode)         "on": arm guard mode (below); "off": disarm
-    reply(topic, text, include)  publish text (+ " <yaw> deg" for include ["yaw"])
+    look()              one webcam frame through YOLO (vision.py): publish to look
+                        {"count", "people": [{"x", "y", "w", "h", "conf", "where"}],
+                        "summary", "device", "timing", "ts"} (no image, ever)
+    follow(mode)        "on": follow mode (below) for FOLLOW_S; "off": stop it
+    reply(topic, text, include)  publish text (+ " <yaw> deg" for include ["yaw"],
+                        + " 2 people: left, center" for include ["people"])
     refuse(reason)      publish "Sorry, <reason>" to reply
 If llama-server can't be reached the elf replies "Sorry, my brain is offline".
 
@@ -72,6 +82,8 @@ Status JSON:
      "servo_deg": <last angle the servo reached, 90 after boot>,
      "naughty_count": <guard triggers, ever>,
      "guard": {"armed", "alarming", "last": {"tilt_deg", "gxy_peak_dps", "adev_peak_g"}},
+     "follow": {"on", "seconds_left"},
+     "camera": {"device", "count", "timing", "error", "ts"} of the last frame (null before),
      "llm": {"url": ..., "ok": <last call worked, null before the first>,
              "warm": <system prompt cached>, "last_ms": ..., "last_timing": {...}},
      "client_id": ..., "ts": <board Unix time>}
@@ -91,6 +103,23 @@ guard(off), or until the elf is set back down and still for 5 s ("cleared"
 alert); then it stays armed. Every trigger counts in naughty_count, which is in
 /status and kept in data/guard.json across restarts. "stop" doesn't touch guard
 mode. The alarm scrolls over whatever a plan is showing.
+
+Camera (vision.py): the webcam is fixed on the base facing the room, so it
+doesn't turn with the elf. YOLO and the LLM never run at the same time: they
+take turns on cpu_turn (the LLM call holds it while generating; a YOLO frame
+holds it while it runs). A frame takes ~1 s for look (opening the camera
+and letting exposure settle) and well under that while following (camera kept
+open); the README has the measured times.
+
+Follow mode: about once a second (FOLLOW_PERIOD_S), take a frame, pick the
+biggest person box, turn its horizontal center into a servo angle
+(vision.angle_for: 90 at the center of the picture, scaled by the camera's field
+of view, clamped to 0..180) and turn there (if it is FOLLOW_DEADBAND_DEG or more
+from the last angle). Every frame is published to look with "follow": true.
+It ends after FOLLOW_S, on "stop following", follow(off), "stop", or a camera
+error, with a reply saying why. Frames are skipped while a plan runs or the LLM
+is thinking. Guard mode stays off while following: following turns guard off
+(a "disarmed" alert) and guard on is refused until following ends.
 
 Yaw comes from the sketch (Bridge.notify "imu_yaw" every 100 ms): the MCU
 integrates the MPU-6050's Z gyro at 100 Hz, minus a bias it measured over the
@@ -119,6 +148,7 @@ from arduino.app_utils import App, Bridge, Logger
 
 import guard
 import planner
+import vision
 from speaker import Speaker
 
 logger = Logger("me193_elf")
@@ -132,6 +162,7 @@ PLAN_TOPIC = f"{TOPIC_PREFIX}/plan"
 SERVO_TEST_TOPIC = f"{TOPIC_PREFIX}/servo_test"
 ALERT_TOPIC = f"{TOPIC_PREFIX}/alert"
 IMU_RECORD_TOPIC = f"{TOPIC_PREFIX}/imu_record"
+LOOK_TOPIC = f"{TOPIC_PREFIX}/look"
 planner.DEFAULT_TOPIC = REPLY_TOPIC     # same on the board; follows ELF_TOPIC_PREFIX in tests
 LLM_URL = os.environ.get("ELF_LLM_URL", "http://172.17.0.1:8081")
 LLM_TIMEOUT_S = 120.0
@@ -146,6 +177,9 @@ ALARM_TEXT = "PUT ME DOWN"
 ALARM_REPEAT_S = (13 + 6 * len(ALARM_TEXT)) * SCROLL_STEP_S + 0.5   # one scroll, then again
 GUARD_FILE = Path(__file__).resolve().parent.parent / "data" / "guard.json"
 GUARD_OFF_WORDS = ("disarm", "guard off")   # exact fast paths, see on_message
+FOLLOW_S = 60.0             # follow mode stops by itself after this
+FOLLOW_PERIOD_S = 1.0       # one frame (and maybe one turn) per this
+FOLLOW_DEADBAND_DEG = 3     # don't turn for less than this (one servo step)
 RECORD_RE = re.compile(r"^/record ([A-Za-z0-9_-]{1,30}) (\d{1,2})$")
 RECORD_COLS = ["t", "ax", "ay", "az", "gx", "gy", "gxy_peak", "adev_peak", "moving"]
 CLIENT_ID = f"me193-elf-{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
@@ -172,6 +206,7 @@ elf = {
     "imu_bus": None,
     "imu_addr": None,
     "servo": 90,            # the sketch centers it at boot
+    "camera": None,         # the last frame's {device, count, timing, error, ts}
 }
 mqtt_up = threading.Event()
 
@@ -196,6 +231,10 @@ alarm_stop = threading.Event()
 alarm_stop.set()                                # set = no alarm running
 speaker = Speaker(log=logger.warning)
 recording = {"label": None, "end": 0.0, "t0": 0.0, "rows": []}   # used under `lock`
+eyes = vision.Eyes(log=logger.info)
+cpu_turn = threading.Lock()                     # LLM generation and YOLO take turns on this
+follow = {"stop": threading.Event(), "thread": None, "until": 0.0, "why": None}   # under follow_lock
+follow_lock = threading.Lock()
 
 
 def wrap180(deg):
@@ -205,6 +244,7 @@ def wrap180(deg):
 def status_dict(kind):
     with lock:
         s = dict(elf)
+        f_left = max(0.0, follow["until"] - time.monotonic()) if following() else None
         g = {"count": guardian.count, "armed": guardian.armed, "alarming": guardian.alarming,
              "last": dict(guardian.last) or None}
     fresh = time.monotonic() - s["yaw_at"] < YAW_STALE_S
@@ -232,6 +272,8 @@ def status_dict(kind):
         "servo_deg": s["servo"],
         "naughty_count": g["count"],
         "guard": {"armed": g["armed"], "alarming": g["alarming"], "last": g["last"]},
+        "follow": {"on": f_left is not None, "seconds_left": None if f_left is None else round(f_left)},
+        "camera": s["camera"],
         "llm": {"url": LLM_URL, "ok": s["llm_ok"], "warm": s["llm_warm"],
                 "last_ms": s["llm_ms"], "last_timing": s["llm_timing"]},
         "client_id": CLIENT_ID,
@@ -334,6 +376,11 @@ def end_alarm(reason, event):
 
 
 def guard_on():
+    """Arm guard mode. Returns True if the speaker is there, False if not (and
+    replies so), None if refused because the elf is following."""
+    if following():
+        client.publish(REPLY_TOPIC, "Not while following: say \"stop following\" first", qos=1)
+        return None
     with lock:
         guardian.arm()
     found = speaker.find(fresh=True)
@@ -404,12 +451,17 @@ def on_message(client, userdata, msg):
         if text == "/status":                       # fast path, even while a plan runs
             publish_status("status")
             logger.info("answered /status")
-        elif text in ("/servo_test", "/sweep"):
+        elif text in ("/servo_test", "/sweep", "/look"):
             commands.put(text)                      # runs in the worker, after any plan
             return
         elif exact in GUARD_OFF_WORDS:              # safety-critical: never the LLM
             guard_off(exact)
             client.publish(REPLY_TOPIC, "disarmed", qos=1)
+        elif exact == "follow me":
+            start_follow()
+        elif exact == "stop following":
+            if not stop_follow("stop following"):
+                client.publish(REPLY_TOPIC, "I wasn't following", qos=1)
         elif exact == "guard on":
             threading.Thread(target=guard_on_reply, daemon=True).start()   # pw-dump: off the MQTT thread
         elif RECORD_RE.match(text):
@@ -463,6 +515,7 @@ def stop():
         except Exception as e:
             logger.warning(f"{fn} failed: {e}")
     servo_done.set()
+    stop_follow("stop")
     client.publish(REPLY_TOPIC, "stopped", qos=1)
     logger.info(f"stop: plan cancelled, {dropped} queued command(s) dropped")
 
@@ -538,6 +591,106 @@ def sweep(epoch):
             return
 
 
+# ---------- camera: look and follow ----------
+
+def look_now(keep_open=False, wait_s=LLM_TIMEOUT_S):
+    """One YOLO frame, never while the LLM generates. Returns vision's result,
+    {"error": ...} if the camera or model failed, or None if the LLM kept the CPU
+    for wait_s."""
+    got = cpu_turn.acquire(timeout=wait_s) if wait_s > 0 else cpu_turn.acquire(blocking=False)
+    if not got:
+        return None
+    try:
+        res = eyes.look(keep_open=keep_open)
+    except Exception as e:                      # CameraError, a broken model, ...
+        logger.warning(f"look failed: {e}")
+        res = {"error": str(e)}
+    finally:
+        cpu_turn.release()
+    res["ts"] = round(time.time(), 3)
+    with lock:
+        elf["camera"] = {k: res.get(k) for k in ("device", "count", "timing", "error", "ts")}
+    return res
+
+
+def publish_look(res, **extra):
+    client.publish(LOOK_TOPIC, json.dumps({**res, **extra}), qos=1)
+
+
+def people_text(res):
+    if res is None:
+        return "nothing: the LLM kept me busy"
+    if "error" in res:
+        return f"nothing: my camera isn't working ({res['error']})"
+    return res["summary"]
+
+
+def following():
+    t = follow["thread"]
+    return t is not None and t.is_alive()
+
+
+def start_follow():
+    """Follow for FOLLOW_S from now (restarts the clock if already following)."""
+    with lock:
+        armed = guardian.armed
+    if armed:
+        guard_off("following")              # guard stays off while following
+    with follow_lock:
+        follow["until"] = time.monotonic() + FOLLOW_S
+        again = following()
+        if not again:
+            follow["stop"], follow["why"] = threading.Event(), None
+            follow["thread"] = threading.Thread(target=follow_loop, args=(follow["stop"],),
+                                                daemon=True, name="follow")
+            follow["thread"].start()
+    msg = f"following for {FOLLOW_S:.0f} s" + (" (again)" if again else "") + (", guard off" if armed else "")
+    client.publish(REPLY_TOPIC, msg, qos=1)
+    logger.info(msg)
+
+
+def stop_follow(why):
+    """End follow mode; True if it was on. The follow thread replies."""
+    with follow_lock:
+        if not following():
+            return False
+        follow["why"] = why
+        follow["stop"].set()
+        return True
+
+
+def follow_loop(stop_ev):
+    why, last_angle, frames = f"{FOLLOW_S:.0f} s are up", None, 0
+    try:
+        while not stop_ev.is_set() and time.monotonic() < follow["until"]:
+            t0 = time.monotonic()
+            with lock:
+                busy = elf["activity"] is not None      # a plan runs or the LLM thinks: skip
+            res = None if busy else look_now(keep_open=True, wait_s=0)
+            if res is not None and "error" in res:
+                why = f"camera error: {res['error']}"
+                break
+            if res is not None:
+                frames += 1
+                target, angle = vision.biggest(res["people"]), None
+                if target:
+                    angle = vision.angle_for(target["x"])
+                    if last_angle is None or abs(angle - last_angle) >= FOLLOW_DEADBAND_DEG:
+                        try:
+                            Bridge.call("servo_to", angle)
+                            last_angle = angle
+                        except Exception as e:
+                            logger.warning(f"follow: servo_to failed: {e}")
+                publish_look(res, follow=True, target=target, angle=angle)
+            stop_ev.wait(max(0.0, FOLLOW_PERIOD_S - (time.monotonic() - t0)))
+        if stop_ev.is_set():
+            why = follow["why"] or "stopped"
+    finally:
+        eyes.close()
+    client.publish(REPLY_TOPIC, f"stopped following ({why})", qos=1)
+    logger.info(f"follow ended: {why}, {frames} frames")
+
+
 def current_yaw():
     s = status_dict("yaw")
     return s["yaw_deg"]
@@ -545,7 +698,7 @@ def current_yaw():
 
 def run_plan(plan, epoch):
     """Execute a validated plan step by step; stops early on "stop"."""
-    got_yaw = None
+    got_yaw, seen = None, None
     for step in plan["steps"]:
         if cancelled(epoch):
             logger.info("plan stopped")
@@ -561,11 +714,22 @@ def run_plan(plan, epoch):
             sweep(epoch)
         elif skill == "guard":
             guard_on() if step["mode"] == "on" else guard_off("guard off")
+        elif skill == "look":
+            seen = look_now()
+            if seen is not None:
+                publish_look(seen)
+        elif skill == "follow":
+            if step["mode"] == "on":
+                start_follow()
+            elif not stop_follow("follow off"):
+                client.publish(REPLY_TOPIC, "I wasn't following", qos=1)
         elif skill == "reply":
             text = step["text"]
             if "yaw" in step["include"]:
                 yaw = got_yaw if got_yaw is not None else current_yaw()
                 text = f"{text} {yaw} deg" if yaw is not None else f"{text} unknown (no IMU)"
+            if "people" in step["include"]:
+                text = f"{text} {people_text(seen)}"
             client.publish(step["topic"], text.strip(), qos=1)
         elif skill == "refuse":
             client.publish(REPLY_TOPIC, f"Sorry, {step['reason']}", qos=1)
@@ -583,7 +747,8 @@ def warm_up():
     """Get the system prompt into llama-server's cache before the first command."""
     while True:
         try:
-            info = planner.warm(LLM_URL, timeout=600)
+            with cpu_turn:
+                info = planner.warm(LLM_URL, timeout=600)
         except planner.LLMError as e:
             logger.info(f"llama-server not ready ({e}); retrying in {WARM_RETRY_S:.0f} s")
             time.sleep(WARM_RETRY_S)
@@ -599,7 +764,8 @@ def handle(text):
     with lock:
         elf["activity"] = "thinking"
     try:
-        raw, info = planner.ask_llm(text, LLM_URL, timeout=LLM_TIMEOUT_S)
+        with cpu_turn:                      # waits for a YOLO frame to finish (< 1 s)
+            raw, info = planner.ask_llm(text, LLM_URL, timeout=LLM_TIMEOUT_S)
         ok = True
     except planner.LLMError as e:
         logger.error(f"LLM unreachable: {e}")
@@ -628,6 +794,13 @@ def worker():
                 with lock:
                     elf["activity"] = "busy"
                 (servo_test if text == "/servo_test" else sweep)(cancel_epoch[0])
+            elif text == "/look":
+                with lock:
+                    elf["activity"] = "busy"
+                seen = look_now()
+                if seen is not None:
+                    publish_look(seen)
+                client.publish(REPLY_TOPIC, f"I see {people_text(seen)}", qos=1)
             else:
                 handle(text)
         except Exception as e:      # one bad command must not stop the elf
@@ -663,6 +836,7 @@ try:
     App.run(user_loop=heartbeat_loop)
 finally:
     alarm_stop.set()
+    stop_follow("app stopping")
     # A clean stop doesn't trigger the will, so say offline ourselves.
     if mqtt_up.is_set():
         client.publish(STATUS_TOPIC, "offline", qos=1, retain=True).wait_for_publish(2)

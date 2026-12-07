@@ -1,0 +1,107 @@
+{
+  "image": "bus.jpg",
+  "frame": "640x480",
+  "imgsz": 320,
+  "runs": 20,
+  "model": "yolov8n-320.onnx",
+  "threads": {
+    "1": {
+      "load_ms": 283,
+      "people": [
+        {
+          "x": 0.164,
+          "y": 0.591,
+          "w": 0.201,
+          "h": 0.473,
+          "conf": 0.84
+        },
+        {
+          "x": 0.354,
+          "y": 0.58,
+          "w": 0.141,
+          "h": 0.425,
+          "conf": 0.82
+        },
+        {
+          "x": 0.915,
+          "y": 0.579,
+          "w": 0.169,
+          "h": 0.452,
+          "conf": 0.8
+        }
+      ],
+      "pre_ms_median": 8.4,
+      "infer_ms_median": 506.3,
+      "post_ms_median": 1.4,
+      "frame_ms_median": 516.0,
+      "frame_ms_min": 513.6,
+      "frame_ms_max": 520.7
+    },
+    "2": {
+      "load_ms": 117,
+      "people": [
+        {
+          "x": 0.164,
+          "y": 0.591,
+          "w": 0.201,
+          "h": 0.473,
+          "conf": 0.84
+        },
+        {
+          "x": 0.354,
+          "y": 0.58,
+          "w": 0.141,
+          "h": 0.425,
+          "conf": 0.82
+        },
+        {
+          "x": 0.915,
+          "y": 0.579,
+          "w": 0.169,
+          "h": 0.452,
+          "conf": 0.8
+        }
+      ],
+      "pre_ms_median": 8.4,
+      "infer_ms_median": 286.0,
+      "post_ms_median": 1.4,
+      "frame_ms_median": 295.9,
+      "frame_ms_min": 295.0,
+      "frame_ms_max": 329.4
+    },
+    "4": {
+      "load_ms": 120,
+      "people": [
+        {
+          "x": 0.164,
+          "y": 0.591,
+          "w": 0.201,
+          "h": 0.473,
+          "conf": 0.84
+        },
+        {
+          "x": 0.354,
+          "y": 0.58,
+          "w": 0.141,
+          "h": 0.425,
+          "conf": 0.82
+        },
+        {
+          "x": 0.915,
+          "y": 0.579,
+          "w": 0.169,
+          "h": 0.452,
+          "conf": 0.8
+        }
+      ],
+      "pre_ms_median": 8.3,
+      "infer_ms_median": 215.2,
+      "post_ms_median": 1.4,
+      "frame_ms_median": 224.9,
+      "frame_ms_min": 222.7,
+      "frame_ms_max": 230.5
+    }
+  },
+  "board": "airfour.local",
+  "when": "2026-12-06T21:55:32-05:00"
+}

@@ -71,8 +71,12 @@ both import it.
   - `turn_to(angle)` turns the elf on its servo, 0 to 180 (90 is straight ahead).
   - `sweep()` looks around: 0, then 180, then back to 90.
   - `guard(mode)` turns guard mode `on` or `off` (below).
+  - `look()` counts the people the webcam sees and says where they are (below).
+  - `follow(mode)` turns the elf toward the nearest person, once a second, for 60 s.
   - `reply(topic, text, include)` publishes; `include: ["yaw"]` appends the yaw (the
-    validator puts a `get_yaw` before it if the model left that out).
+    validator puts a `get_yaw` before it if the model left that out), and every reply
+    after a `look` gets `"people"` ("I see 2 people: left, center"), which the model
+    never has to write.
   - `refuse(reason)` publishes "Sorry, <reason>".
 - **Compact output:** the model writes `[{"skill":"matrix_text","text":"Hi"}]` and the
   validator fills in the rest: a closing reply if there is none, topic `ME193/q/ceci/reply`,
@@ -97,8 +101,9 @@ both import it.
   refuses them.
 - **Fast paths (no LLM):** exactly `/status`; `stop` cancels the running plan, drops
   queued commands, clears the matrix and stops the servo where it is; `guard on` arms
-  guard mode, and `disarm` or `guard off` turns it off at once; `/servo_test` runs the servo vs. yaw test below; `/record` and
-  `/sweep` are for recording guard data.
+  guard mode, and `disarm` or `guard off` turns it off at once; `follow me` and
+  `stop following` start and end follow mode; `/look` runs one look; `/servo_test`
+  runs the servo vs. yaw test below; `/record` and `/sweep` are for recording guard data.
 - **Topic `plan`:** every LLM command publishes `{"command", "raw", "plan", "timing"}`.
   `timing` splits the time into `prompt_ms` (reading the prompt), `predict_ms`
   (writing the plan) and `overhead_ms`, with token counts. The app log has the same split.
@@ -217,14 +222,77 @@ The thresholds stayed as above. If an everyday bump ever does set it off, raise
 shake the elf. Otherwise the vibration could keep it from counting as still, or set off a
 new alarm.
 
+### Camera: look and follow
+
+The webcam sits on the base facing the room and does **not** turn with the elf. It is on
+the board's USB-C through a powered hub, so the board has to be the USB host: the
+hub plugs into the board, and the hub's power supply powers the board. When the board
+is plugged into the Mac instead, it is a USB *device* and sees no webcam (`lsusb` is
+empty and `/sys/class/typec/port0/data_role` says `host [device]`).
+`board/python/vision.py` does all of it, on the board:
+
+- **Camera:** opened like the finger lock's `board_camera.py`: OpenCV on V4L2, YUYV,
+  640x480, auto exposure given 1 s to settle. Unlike the lock, the exposure isn't
+  locked, because a pretrained detector doesn't need to match training images. The board's own
+  `/dev/video0` and `video1` are its video encoder and decoder, so the first other capture
+  device that gives a frame is used (`ELF_CAMERA=/dev/videoN` forces one).
+- **Model:** the pretrained COCO YOLOv8n that the minifig project started from,
+  exported to ONNX at 320x320 by `tools/export_yolo.py`, run with `onnxruntime` on the
+  CPU. Only the person class is kept, at a score of 0.40 or more. The letterbox and NMS
+  are in numpy (the board's OpenCV has no `dnn` module), so the board needs no
+  Ultralytics or torch. The checks on the Mac (`bus.jpg`, `zidane.jpg`) find the same
+  people at the same places as Ultralytics. The `.onnx` file isn't in git (`models/`
+  is ignored like the LLM models). `deploy_board.sh` copies it.
+- **Snapshots never leave the board:** a frame exists only in memory until it has been
+  through YOLO. Only the counts and boxes are published, to `ME193/q/ceci/look`:
+  `{"count", "people": [{"x", "y", "w", "h", "conf", "where"}], "summary", "device", "timing"}`,
+  with x and y from 0 to 1.
+- **`look()`:** one frame. Each person is `left`, `center` or `right` by thirds of the
+  picture, from the camera's view. That is the elf's own left and right when it faces the room at 90.
+  The reply is "I see 2 people: left, center", "I see no people", or "I see nothing: my
+  camera isn't working (...)".
+- **`follow(on)`:** about once a second, take a frame, pick the biggest person box
+  (probably the nearest person), and turn to `90 - atan((x - 0.5) * 2 * tan(HFOV/2))`,
+  clamped to 0..180. The servo only moves if the new angle is 3 degrees or more from the
+  last one. A bigger servo angle turns the elf counterclockwise (`servo_yaw.csv`), so a
+  person on the left of the picture means a bigger angle. `HFOV_DEG` is 60, a typical
+  webcam, until it is measured. With that, the elf only turns between 60 and 120,
+  because people outside that range aren't in the picture.
+- **When follow ends:** after 60 s, on `stop following`, `follow(off)`, `stop`, or a
+  camera error. A reply says why ("stopped following (60 s are up)"). Saying `follow me`
+  again restarts the 60 s.
+- **Guard stays off while following:** starting to follow turns guard off (a `disarmed`
+  alert), and `guard on` is refused until following ends. Frames are skipped while a
+  plan runs.
+- **YOLO never runs while the LLM generates:** the LLM call and a YOLO frame take turns
+  on one lock. A command waits at most one frame (~0.2 s), and follow skips frames while
+  the LLM is planning.
+- **Qwen doesn't pick the camera skills:** it got 0 of the 3 camera tests on the Mac (Llama
+  got 2), even with one `look` example and several wordings tried. So `follow me`,
+  `stop following` and `/look` are exact fast paths, like the guard words.
+
+**One YOLO frame on the board** (`tools/yolo_timing.py`, `results/yolo_timing.md`,
+640x480 frame of Ultralytics' `bus.jpg`, 20 runs, the LLM idle):
+
+| threads | frame (median) | min | max | letterbox | inference | NMS | people found |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 516.0 ms | 513.6 | 520.7 | 8.4 | 506.3 | 1.4 | 3 |
+| 2 | 295.9 ms | 295.0 | 329.4 | 8.4 | 286.0 | 1.4 | 3 |
+| 4 | 224.9 ms | 222.7 | 230.5 | 8.3 | 215.2 | 1.4 | 3 |
+
+So follow uses all 4 cores, which is safe because the LLM never runs at the same time. A frame
+then takes about a quarter of a second, which leaves most of each 1 s follow cycle free.
+A `look` also opens the camera and waits 1 s for its exposure, so it takes about
+1.3 s in total. Follow keeps the camera open.
+
 ### Speed on the board
 
 AirFour reads 16 tok/s and writes 10.4 tok/s with Qwen 0.5B (Llama 1B: 6.9 and 3.9), so:
 
-- **Static prompt:** the system prompt plus 16 example turns is about 745 tokens with
-  Qwen's template and 753 with Llama's (692 before guard mode). It never changes and the command comes last, so
+- **Static prompt:** the system prompt plus 17 example turns is about 801 tokens with
+  Qwen's template and 809 with Llama's (745 before the camera, 692 before guard mode). It never changes and the command comes last, so
   `cache_prompt` means each command reads only its own ~11 tokens. That's well over the
-  ~400 target: the servo skills needed 5 more examples and guard mode 1, and a 418-token version (before
+  ~400 target: the servo skills needed 5 more examples, and guard mode and the camera 1 each, and a 418-token version (before
   the servo) already scored worse and broke Fred's pattern on Llama. The extra length
   costs only at warm-up. No live state goes in the prompt; `get_yaw` reads the yaw when
   the plan runs. Qwen is sensitive to the examples: reordering them moves its score by
@@ -249,6 +317,7 @@ address, and it can't be reached from Wi-Fi. Set `ELF_LLM_URL` to override.
 ```bash
 python tests/test_planner.py                  # validator, offline
 python tests/test_guard.py                    # guard logic and speaker lookup, offline
+python tests/test_vision.py                   # camera geometry (left/center/right, angles), offline
 llama-server -m models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 8081 -np 1 &
 python tools/run_tests.py --label qwen2.5-0.5b --board-rates 16,10.4
 python tools/run_tests.py --label llama3.2-1b  --board-rates 6.9,3.9   # after restarting with Llama
@@ -258,8 +327,9 @@ ssh -f -N -L 18081:172.17.0.1:8081 $BOARD
 python tools/run_tests.py --url http://127.0.0.1:18081 --label board-qwen2.5-0.5b
 ```
 
-`tests/commands.yaml` has 44 commands with the plans they should produce (easy,
-multi-step, yaw, out-of-scope, nonsense, too long, bad topic, turn, out-of-range turn, guard). `run_tests.py` writes
+`tests/commands.yaml` has 47 commands with the plans they should produce (easy,
+multi-step, yaw, out-of-scope, nonsense, too long, bad topic, turn, out-of-range turn, guard,
+camera). `run_tests.py` writes
 `results/<label>.csv` with pass/fail, why, the read/write time split and token counts,
 plus a board-time estimate when you give `--board-rates`.
 
@@ -267,28 +337,33 @@ plus a board-time estimate when you give `--board-rates`.
 the suite. It was committed before any later prompt change. Nothing is ever tuned
 against it: it runs once, on the board with Qwen, and its score is reported separately.
 
-### Results (44 commands, `results/*.csv`)
+### Results (47 commands, `results/*.csv`)
 
 | | Qwen 0.5B, board | Qwen 0.5B, Mac | Llama 1B, Mac |
 | --- | --- | --- | --- |
-| Passed | 32/44 | 33/44 | 38/44 |
-| Passed without the command checks | 29 | 30 | 33 |
-| Turn (7) / out-of-range turns (3) / guard (3) | 6 / 3 / 0 | 6 / 3 / 0 | 6 / 3 / 2 |
-| Median per command | 3.0 s (read 0.9 + write 2.0) | 0.11 s | 0.12 s |
-| Slowest command | 5.0 s | 0.22 s | 0.26 s |
+| Passed | 31/47 | 31/47 | 38/47 |
+| Passed without the command checks | 28 | 29 | 35 |
+| Turn (7) / out-of-range turns (3) / guard (3) / camera (3) | 5 / 3 / 0 / 0 | 5 / 3 / 0 / 0 | 6 / 3 / 2 / 2 |
+| The 44 commands from before the camera | 31/44 (was 32) | 31/44 (was 33) | 36/44 (was 38) |
+| Median per command | 3.3 s (read 0.9 + write 2.1) | 0.09 s | 0.11 s |
+| Slowest command | 5.4 s | 0.19 s | 0.26 s |
 
-Per command the board reads a median of 10 new tokens (the other ~735 are cached) and
-writes 18. The command checks (the safety rule among them) now catch every
-out-of-range turn. Qwen answers all three guard phrasings with a refusal, which is why
-`guard on`, `guard off` and `disarm` are exact fast paths (see Guard mode).
-`results/board-llama3.2-1b.csv` is the older 41-command run (31/41, median 7.4 s, slowest
-15.2 s, warm-up ~100 s); Llama was not re-run on the board.
+Per command the board reads a median of 11 new tokens (the other ~794 are cached) and
+writes 17. The command checks (the safety rule among them) catch every out-of-range
+turn. Qwen answers the guard and camera commands with a refusal (or, for "how many
+people can you see?", a look with a stray `get_yaw`), which is why the guard words,
+`follow me`, `stop following` and `/look` are exact fast paths. Adding the camera lines to
+the prompt cost Qwen 1-2 of the older tests (sweeps where a yaw was asked for); 8 prompt
+variants (wording, example position, no example) all scored 27-33 and none got a camera
+test, so the simplest one stayed. `results/board-llama3.2-1b.csv` is the older
+41-command run (31/41, median 7.4 s, slowest 15.2 s, warm-up ~100 s); Llama was not
+re-run on the board.
 
 ### Held-out set (12 commands, run once)
 
 `tests/heldout.yaml` holds 12 commands written by someone who hadn't seen the suite.
 They were committed before the guard and safety prompt changes and run exactly once, on the
-board with Qwen 0.5B, after the final deploy. Nothing was tuned against them.
+board with Qwen 0.5B, after the guard deploy (before the camera). Nothing was tuned against them.
 
 | | Qwen 0.5B, board |
 | --- | --- |

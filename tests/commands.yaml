@@ -287,3 +287,24 @@
     - {skill: guard, mode: "on"}
     - {skill: matrix_text, text: ON DUTY}
     - {skill: reply, topic: ME193/q/ceci/reply, include: []}
+
+- id: look_count
+  category: camera
+  command: how many people can you see?
+  expect:
+    - {skill: look}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: [people]}
+
+- id: look_to_topic
+  category: camera
+  command: count the people in the room and send it to topic lab
+  expect:
+    - {skill: look}
+    - {skill: reply, topic: lab, include: [people]}
+
+- id: follow_on
+  category: camera
+  command: start following me
+  expect:
+    - {skill: follow, mode: "on"}
+    - {skill: reply, topic: ME193/q/ceci/reply, include: []}

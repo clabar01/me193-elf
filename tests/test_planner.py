@@ -96,6 +96,24 @@ def test_guard():
         assert skills(V(bad)) == ["refuse"], bad
 
 
+def test_look_and_follow():
+    p = V('[{"skill":"look"}]', "how many people do you see?")
+    assert skills(p) == ["look", "reply"]
+    assert p["steps"][1]["include"] == ["people"] and p["steps"][1]["text"] == "I see"
+    p = V('[{"skill":"look"},{"skill":"reply","topic":"lab"}]', "count people, send it to topic lab")
+    assert p["steps"][1]["topic"] == "lab" and p["steps"][1]["include"] == ["people"]
+    p = V('[{"skill":"matrix_text","text":"Hi"},{"skill":"reply"}]', "say Hi")
+    assert p["steps"][1]["include"] == []               # no look, no people
+    assert skills(V('[{"skill":"follow","mode":"on"}]', "follow me")) == ["follow", "reply"]
+    assert skills(V('[{"skill":"follow","mode":"off"}]')) == ["follow", "reply"]
+    p = V('[{"skill":"look"},{"skill":"reply"},{"skill":"reply"},{"skill":"reply","topic":"lab"}]',
+          "count people, send it to topic lab")
+    assert [(x["skill"], x.get("topic")) for x in p["steps"]] == \
+        [("look", None), ("reply", planner.DEFAULT_TOPIC), ("reply", "lab")]   # the repeat is gone
+    for bad in ('[{"skill":"look","x":1}]', '[{"skill":"follow"}]', '[{"skill":"follow","mode":"left"}]'):
+        assert skills(V(bad)) == ["refuse"], bad
+
+
 def test_text_limit_is_40():
     assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 40}]})) == ["matrix_text", "reply"]
     assert skills(V({"steps": [{"skill": "matrix_text", "text": "x" * 41}]})) == ["refuse"]
