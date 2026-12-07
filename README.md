@@ -133,14 +133,17 @@ stays on the header I2C pins). The sketch drives it with the `Servo` library:
   TIM2 is 32-bit. D20/D21 are on TIM2 too, but they are the IMU's SDA/SCL. At boot
   the sketch reports `servo: hardware PWM D2 TIM2_CH2 ready, 32000000 cycles/s ...,
   pwm_set ok` (also 10 s later and on every `/servo_raw`).
-- **Why:** the Servo library makes the pulses in software on this core, and their timing
-  jitters. It showed while stepping slowly and while holding: eased 1° steps jittered the
-  whole way, and a `/servo_raw` jump was clean except for a little jitter while holding.
-  The interim fix was single jumps with a quick release (git tag `servo-jump`).
-  Hardware pulses don't jitter, so moves ease in and out again: up to 90°/s,
-  accelerating and braking at 200°/s², with a new position every 20 ms period. A move
-  is held 0.3 s after it arrives, then released (no pulses), and then `servo_done` is
-  reported. `/servo_raw <angle>` is still a single jump, for comparison.
+- **Every move is one jump:** `turn_to`, sweep and follow steps write the target once,
+  and the servo gets there at its own speed. The sketch holds it 0.15 s + 0.25 s per
+  60° of travel (0.9 s for 180°), releases it (no pulses), then reports `servo_done`.
+  Plans wait for that, and follow takes its next frame after it.
+- **Why jumps, tested on the elf:** with the Servo library (software pulses, D9), eased
+  1° steps jittered the whole way, and a `/servo_raw` jump was clean except for a
+  little jitter while holding. With hardware PWM on D2 (jitter-free pulses), the jump
+  was smooth, but eased moves still ticked the whole way. So the ticking isn't the signal:
+  it's the servo starting and stopping for each small step (a slightly new target every
+  20 ms). Easing can't be smooth with this servo, so single jumps on hardware PWM it
+  is. The software-pulse jump version, on D9, is git tag `servo-jump`.
 - **Sweep:** 0, pause 0.5 s, 180, pause 0.5 s, back to 90.
 - **Boot:** where the servo starts is unknown, so it still creeps to 90 gently, with
   short bursts of pulses, before the gyro bias is measured.

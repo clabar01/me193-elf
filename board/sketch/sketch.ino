@@ -6,17 +6,18 @@
 // TIM2_CH2, and TIM2 is 32-bit, so it can make the 20 ms (50 Hz) servo period
 // (D9 is TIM4, 16-bit, prescaler 4: it overflows after ~2 ms, so it can't). The
 // Zephyr PWM driver sets the pulse width directly, SERVO_MIN_US..SERVO_MAX_US for
-// 0..180. The Servo library made the pulses in software and they jittered (eased
-// stepping jittered the whole way); hardware pulses don't, so moves ease again:
-// the speed ramps up at SERVO_ACCEL_DPS2 to at most SERVO_MAX_DEG_PER_S and back
-// down before the target, with a new position every 20 ms period. After arriving
-// it is held SERVO_HOLD_MS, then released (pulse width 0: no pulses), and
-// servo_done is reported. Released, it can't buzz and disturb the yaw.
+// 0..180, so the signal doesn't jitter (the Servo library's software pulses did).
+// Every move is ONE jump: the target is written once and the servo gets there at
+// its own speed, held SERVO_HOLD_BASE_MS + SERVO_HOLD_PER_60_MS per 60 degrees of
+// travel, then released (no pulses), and servo_done is reported. Tested on the
+// elf: even with jitter-free hardware pulses, eased stepping (a slightly new
+// target every 20 ms) still ticked the whole way, so the ticking is the servo
+// starting and stopping for each small step, not the signal; a single jump on
+// D2 was smooth. Released, it can't buzz and disturb the yaw.
 // At boot it goes to 90 (centered) BEFORE the gyro bias is measured, so the
 // centering move can't spoil the bias; because where it starts is unknown, it
 // creeps there with short bursts of pulses (servoSoftStart) instead of jumping.
 // Angles are clamped to 0..180, 90 = forward.
-// (The single-jump version with the Servo library is git tag servo-jump.)
 //
 // IMU: MPU-6050 at 0x68 (or 0x69 if AD0 is high), 100 kHz, on whichever bus
 // it answers: Wire (i2c2, the labeled SDA/SCL header pins) is tried first, then
@@ -46,9 +47,9 @@
 //   Bridge.provide("scroll_text", text) scroll text once across the matrix
 //   Bridge.notify("scroll_done", n_cols) when that text has left the matrix
 //   Bridge.provide("matrix_clear")      stop any scroll and blank the matrix ("stop")
-//   Bridge.provide("servo_to", angle)   eased move to angle (clamped 0..180), hold, release
-//   Bridge.provide("servo_stop")        stop where it is now ("stop"), hold, release
-//   Bridge.provide("servo_raw", angle)  debug: ONE jump (no easing), held a fixed
+//   Bridge.provide("servo_to", angle)   jump the servo to angle (clamped 0..180), hold, release
+//   Bridge.provide("servo_stop")        release the servo now ("stop"; a jump can't be cut short)
+//   Bridge.provide("servo_raw", angle)  debug: the same jump, but held a fixed
 //                                       SERVO_RAW_HOLD_MS, then servo_done like a move
 //   Bridge.notify("servo_done", angle)  the servo has reached its target (or stopped)
 //                                       and been released, so it is idle and still
@@ -85,11 +86,8 @@ const int SERVO_PIN = 2;                       // D2 = PB3 = TIM2_CH2 (hardware 
 const int SERVO_HOME = 90;                     // centered: attach the horn here
 const uint32_t SERVO_PERIOD_US = 20000;        // 50 Hz
 const int SERVO_MIN_US = 500, SERVO_MAX_US = 2500;   // pulse width for 0 and 180 degrees
-const uint32_t SERVO_TICK_MS = 20;             // one position update per period
-const float SERVO_MAX_DEG_PER_S = 90.0f;       // top speed (0->180 in ~2.6 s with the ramps)
-const float SERVO_ACCEL_DPS2 = 200.0f;         // ease in/out
-const float SERVO_MIN_DEG_PER_S = 4.0f;        // slowest creep at the very end, so it always arrives
-const uint32_t SERVO_HOLD_MS = 300;            // after arriving: hold, then release
+const uint32_t SERVO_HOLD_BASE_MS = 150;       // hold after a jump: this...
+const uint32_t SERVO_HOLD_PER_60_MS = 250;     // ...plus this per 60 degrees of travel (180 -> 0.9 s)
 const uint32_t SERVO_RAW_HOLD_MS = 1000;       // servo_raw: a full jump takes the servo itself ~0.5 s
 const uint32_t SERVO_BOOT_HOLD_MS = 500;       // boot: hold at 90 after the soft start
 const int SERVO_BOOT_BURSTS = 16;              // boot soft start: bursts of 1-4 pulses...
@@ -252,22 +250,17 @@ void updateScroll() {
 
 // ---------- Servo ----------
 // servo_to / servo_raw / servo_stop run on the Bridge thread, so they only leave a
-// request; loop() runs the eased move one period at a time, holds SERVO_HOLD_MS at
-// the target, then releases the servo and reports servo_done.
+// request; loop() does the jump (one write), holds, releases and reports servo_done.
 static const struct pwm_dt_spec servoPwm = PWM_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), SERVO_PWM_IDX);
 int servoPwmErr = 0;                           // last pwm_set error (0 = fine), reported at boot
 bool servoDriven = false;                      // pulses on
-int servoPos = SERVO_HOME;                     // where the servo is, rounded (reported)
-float servoPosF = SERVO_HOME;                  // where it is, exactly (written)
-float servoVel = 0;                            // deg/s, signed
-volatile int servoTarget = SERVO_HOME;
-volatile bool servoMoving = false;
-volatile bool servoStopReq = false;
+int servoPos = SERVO_HOME;                     // the angle last written (where it is, once arrived)
+volatile int servoJumpReq = -1;                // servo_to angle waiting for loop(), -1 = none
 volatile int servoRawReq = -1;                 // servo_raw angle waiting for loop(), -1 = none
-uint32_t servoHoldMs = SERVO_HOLD_MS;          // this hold's length (longer after servo_raw)
-bool servoHolding = false;                     // arrived, still driven until servoHoldMs
-uint32_t lastServoStepMs = 0;
-uint32_t servoArrivedMs = 0;
+volatile bool servoStopReq = false;
+bool servoHolding = false;                     // jumped, still driven until servoHoldMs
+uint32_t servoArrivedMs = 0;                   // when the jump was written
+uint32_t servoHoldMs = 0;                      // this jump's hold
 
 // Pulse width for deg (0..180), or 0 = no pulses (released). The timer applies a
 // new width at the start of the next period, so no pulse is ever cut short.
@@ -276,8 +269,8 @@ void servoPulseUs(uint32_t us) {
   if (r != 0) servoPwmErr = r;
 }
 
-void servoWriteDeg(float deg) {
-  servoPulseUs(SERVO_MIN_US + (uint32_t)lroundf(constrain(deg, 0.0f, 180.0f) * (SERVO_MAX_US - SERVO_MIN_US) / 180.0f));
+void servoWriteDeg(int deg) {
+  servoPulseUs(SERVO_MIN_US + (uint32_t)constrain(deg, 0, 180) * (SERVO_MAX_US - SERVO_MIN_US) / 180);
   servoDriven = true;
 }
 
@@ -301,8 +294,6 @@ void servoSoftStart() {
   delay(SERVO_BOOT_HOLD_MS);
   servoRelease();
   servoPos = SERVO_HOME;
-  servoPosF = SERVO_HOME;
-  servoVel = 0;
 }
 
 // "servo: hardware PWM on D2 ..." status line: at boot, 10 s later, and on servo_raw.
@@ -317,92 +308,59 @@ void servoReport() {
 }
 
 void servo_to(int angle) {
-  servoTarget = constrain(angle, 0, 180);
-  servoMoving = true;
+  servoJumpReq = constrain(angle, 0, 180);
 }
 
 void servo_stop() {
   servoStopReq = true;
-  servoMoving = true;
 }
 
 void servo_raw(int angle) {
   servoRawReq = constrain(angle, 0, 180);
 }
 
-void servoArrive(uint32_t holdMs) {
-  servoMoving = false;
-  servoVel = 0;
-  if (servoDriven) {                             // hold a moment, then release
-    servoHolding = true;
-    servoArrivedMs = millis();
-    servoHoldMs = holdMs;
-  } else {                                       // nothing to do (already there)
-    Bridge.notify("servo_done", servoPos);
-  }
+// One write of angle, then hold for holdMs (the servo moves at its own speed).
+void servoJump(int angle, uint32_t holdMs) {
+  servoPos = angle;
+  servoWriteDeg(angle);
+  servoHolding = true;
+  servoArrivedMs = millis();
+  servoHoldMs = holdMs;
 }
 
-// One period's worth of an eased move: speed up at SERVO_ACCEL_DPS2 to
-// SERVO_MAX_DEG_PER_S, and slow down once the distance left is the braking
-// distance v^2 / 2a. If the target changes toward the other side mid-move, it
-// brakes first, so it never reverses abruptly.
 void updateServo() {
   static bool reported = false;
   if (!reported && millis() > 10000) {           // the boot report again, once Python surely listens
     reported = true;
     servoReport();
   }
-  if (servoRawReq >= 0) {                        // debug jump: one write, nothing in between
-    int angle = servoRawReq;
-    servoRawReq = -1;
+  if (servoStopReq) {                            // "stop": release now, drop any request
     servoStopReq = false;
-    servoTarget = angle;
-    servoPosF = angle;
-    servoPos = angle;
-    servoWriteDeg(servoPosF);
-    servoReport();
-    servoArrive(SERVO_RAW_HOLD_MS);
+    servoJumpReq = -1;
+    servoRawReq = -1;
+    if (servoHolding) {
+      servoHolding = false;
+      servoRelease();
+    }
+    Bridge.notify("servo_done", servoPos);
     return;
   }
-  if (servoMoving) {
-    if (millis() - lastServoStepMs < SERVO_TICK_MS) return;
-    const float dt = SERVO_TICK_MS / 1000.0f;
-    lastServoStepMs = millis();
-    if (servoStopReq) {                          // "stop": stay where it is now
-      servoStopReq = false;
-      servoTarget = servoPos;
-      servoPosF = servoPos;
-      if (servoDriven) servoWriteDeg(servoPosF);
-      servoArrive(SERVO_HOLD_MS);
+  if (servoRawReq >= 0) {                        // debug: fixed hold
+    int angle = servoRawReq;
+    servoRawReq = -1;
+    servoJump(angle, SERVO_RAW_HOLD_MS);
+    servoReport();
+    return;
+  }
+  if (servoJumpReq >= 0) {
+    int angle = servoJumpReq;
+    servoJumpReq = -1;
+    if (angle == servoPos && !servoHolding && !servoDriven) {
+      Bridge.notify("servo_done", servoPos);     // already there, released: nothing to do
       return;
     }
-    float err = servoTarget - servoPosF;
-    if (fabsf(err) < 0.01f) {                    // landed exactly on the last step
-      servoPosF = servoTarget;
-      servoPos = servoTarget;
-      servoArrive(SERVO_HOLD_MS);
-      return;
-    }
-    servoHolding = false;
-    float dir = err > 0 ? 1.0f : -1.0f;
-    float speed = servoVel * dir;                // > 0: already moving toward the target
-    if (speed < 0) {
-      speed = min(0.0f, speed + SERVO_ACCEL_DPS2 * dt);           // brake the wrong way first
-    } else if (fabsf(err) <= speed * speed / (2 * SERVO_ACCEL_DPS2)) {
-      speed = max(SERVO_MIN_DEG_PER_S, speed - SERVO_ACCEL_DPS2 * dt);   // ease out
-    } else {
-      speed = min(SERVO_MAX_DEG_PER_S, max(SERVO_MIN_DEG_PER_S, speed + SERVO_ACCEL_DPS2 * dt));  // ease in
-    }
-    servoVel = speed * dir;
-    float step = servoVel * dt;
-    if (fabsf(step) >= fabsf(err) && speed >= 0) {
-      servoPosF = servoTarget;                   // last step lands exactly
-    } else {
-      servoPosF += step;
-    }
-    servoPosF = constrain(servoPosF, 0.0f, 180.0f);
-    servoPos = (int)lroundf(servoPosF);
-    servoWriteDeg(servoPosF);
+    uint32_t travel = abs(angle - servoPos);
+    servoJump(angle, SERVO_HOLD_BASE_MS + SERVO_HOLD_PER_60_MS * travel / 60);
     return;
   }
   if (servoHolding && millis() - servoArrivedMs >= servoHoldMs) {
@@ -621,7 +579,7 @@ void notifyMotion() {
   if (millis() - lastMotionMs < MOTION_NOTIFY_MS) return;
   lastMotionMs = millis();
   if (mN == 0) return;                           // no samples (sensor down)
-  int moving = (servoMoving || servoHolding) ? 1 : 0;
+  int moving = servoHolding ? 1 : 0;
   Bridge.notify("imu_motion", (float)(mSumAx / mN), (float)(mSumAy / mN), (float)(mSumAz / mN),
                 (float)(mSumGx / mN), (float)(mSumGy / mN), mGxyPeak, mAdevPeak, moving);
   mSumAx = mSumAy = mSumAz = mSumGx = mSumGy = 0;
