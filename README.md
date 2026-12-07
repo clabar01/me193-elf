@@ -239,17 +239,36 @@ plus a board-time estimate when you give `--board-rates`.
 the suite. It was committed before any later prompt change. Nothing is ever tuned
 against it: it runs once, on the board with Qwen, and its score is reported separately.
 
-### Results (41 commands, `results/*.csv`)
+### Results (44 commands, `results/*.csv`)
 
-| | Qwen 0.5B, board | Llama 1B, board | Qwen 0.5B, Mac | Llama 1B, Mac |
-| --- | --- | --- | --- | --- |
-| Passed | 31/41 | 31/41 | 31/41 | 33/41 |
-| Passed without the command checks | 30 | 27 | 30 | 29 |
-| Turn commands (7) / out-of-range turns (3) | 7 / 2 | 5 / 2 | 7 / 2 | 5 / 2 |
-| Median per command | 3.2 s (read 1.0 + write 2.2) | 7.4 s (read 2.6 + write 4.6) | 0.11 s | 0.12 s |
-| Slowest command | 5.8 s | 15.2 s | 0.18 s | 0.26 s |
-| Warm-up (whole prompt, once) | 43 s (692 tokens) | ~100 s (estimate) | 0.1 s | 0.2 s |
+| | Qwen 0.5B, board | Qwen 0.5B, Mac | Llama 1B, Mac |
+| --- | --- | --- | --- |
+| Passed | 32/44 | 33/44 | 38/44 |
+| Passed without the command checks | 29 | 30 | 33 |
+| Turn (7) / out-of-range turns (3) / guard (3) | 6 / 3 / 0 | 6 / 3 / 0 | 6 / 3 / 2 |
+| Median per command | 3.0 s (read 0.9 + write 2.0) | 0.11 s | 0.12 s |
+| Slowest command | 5.0 s | 0.22 s | 0.26 s |
 
-Per command the board reads a median of 10-11 new tokens (the rest is cached) and
-writes 14-18. Both models miss "spin around 360 degrees" (they sweep instead of
-refusing). Llama also refuses two of the combined turn commands.
+Per command the board reads a median of 10 new tokens (the other ~735 are cached) and
+writes 18. The command checks (the safety rule among them) now catch every
+out-of-range turn. Qwen answers all three guard phrasings with a refusal, which is why
+`guard on`, `guard off` and `disarm` are exact fast paths (see Guard mode).
+`results/board-llama3.2-1b.csv` is the older 41-command run (31/41, median 7.4 s, slowest
+15.2 s, warm-up ~100 s); Llama was not re-run on the board.
+
+### Held-out set (12 commands, run once)
+
+`tests/heldout.yaml` holds 12 commands written by someone who hadn't seen the suite.
+They were committed before the guard and safety prompt changes and run exactly once, on the
+board with Qwen 0.5B, after the final deploy. Nothing was tuned against them.
+
+| | Qwen 0.5B, board |
+| --- | --- |
+| Passed | **8/12** (7 without the command checks) |
+| Median / slowest | 3.2 s / 5.9 s |
+
+Misses: "pls light up NOEL on the leds" added a sweep; "type JOY on the display and let me
+know when ur finished" was refused; "scroll SNOW, after that scroll ICE" became four sweeps;
+"send your yaw angle to topic santa" left the yaw out of the message. All three refusal
+commands passed (including "turn all the way around to 300", which the safety rule refuses
+on its own), and so did both turns and the heading question.
