@@ -2,6 +2,7 @@
 # Deploy the board app (board/) to AirFour as ~/ArduinoApps/me193_elf and start it.
 #
 #   board/deploy_board.sh
+#   board/deploy_board.sh --python     # Python only: ~15 s, no sketch compile or reflash
 #   echo arduino@<board IP> > board/.board            # other network: see board/board_host.sh
 #
 # Copies app.yaml, python/ (with sounds/ and the YOLO model, models/yolov8n-320.onnx,
@@ -11,12 +12,18 @@
 #   ssh $BOARD arduino-app-cli properties set default ~/ArduinoApps/me193_elf
 # 'app start' recompiles and reflashes the MCU (a few minutes), so power-cycle the
 # board afterwards before trusting it, keeping it still for the 2 s gyro calibration.
+# --python copies only python/ (with sounds/ and models/) and restarts the app's
+# container: the sketch keeps running (no reflash, no power cycle, the yaw carries
+# on). Use the full deploy when sketch/, app.yaml or requirements.txt changed, or
+# when me193_elf isn't the app that is running.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+PY_ONLY=0
 case "${1:-}" in
   "") ;;
-  -h | --help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  --python) PY_ONLY=1 ;;
+  -h | --help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "unknown option: $1 (use --help)" >&2; exit 2 ;;
 esac
 
@@ -24,6 +31,18 @@ source board/board_host.sh
 APP="ArduinoApps/me193_elf"
 
 echo "board: $BOARD"
+if [[ $PY_ONLY == 1 ]]; then
+  [[ -n "$(ssh "$BOARD" "docker ps -q -f name=^me193_elf-main-1\$")" ]] \
+    || { echo "me193_elf isn't running: use the full deploy" >&2; exit 1; }
+  echo "copying board/python/ to $BOARD:$APP/python/ (Python only)"
+  scp -q board/python/*.py board/python/requirements.txt "$BOARD:$APP/python/"
+  ssh "$BOARD" "mkdir -p $APP/python/sounds $APP/python/models"
+  scp -q board/python/sounds/*.wav "$BOARD:$APP/python/sounds/"
+  [[ -f board/python/models/yolov8n-320.onnx ]] && scp -q board/python/models/yolov8n-320.onnx "$BOARD:$APP/python/models/"
+  ssh "$BOARD" "docker restart me193_elf-main-1" >/dev/null
+  echo "app restarted (sketch untouched, no power cycle needed)"
+  exit 0
+fi
 echo "copying board/app.yaml, python/, sketch/ to $BOARD:$APP/"
 ssh "$BOARD" "mkdir -p $APP/python $APP/sketch"
 scp -q board/app.yaml "$BOARD:$APP/"

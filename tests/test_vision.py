@@ -17,12 +17,13 @@ def test_where():
 
 def test_angle_for():
     assert vision.angle_for(0.5) == 90
-    assert vision.angle_for(0.0, hfov=60) == 120        # left edge: half the field of view to the left
-    assert vision.angle_for(1.0, hfov=60) == 60
-    assert vision.angle_for(0.25, hfov=60) == 106       # atan(0.5 * tan 30) = 16.1 deg, not 15
-    assert vision.angle_for(0.2) > 90 > vision.angle_for(0.8)   # left of the picture -> bigger angle
-    assert vision.angle_for(0.0, hfov=179) == 180 and vision.angle_for(1.0, hfov=179) == 0   # clamped
-    assert vision.angle_for(0.0, hfov=60, sign=-1) == 60     # if the servo turned the other way
+    assert vision.angle_for(0.0, hfov=60, sign=1) == 120    # left edge: half the field of view
+    assert vision.angle_for(1.0, hfov=60, sign=1) == 60
+    assert vision.angle_for(0.25, hfov=60, sign=1) == 106   # atan(0.5 * tan 30) = 16.1 deg, not 15
+    assert vision.angle_for(0.0, hfov=179, sign=1) == 180 and vision.angle_for(1.0, hfov=179, sign=1) == 0
+    assert vision.TURN_SIGN == -1                           # set on the real elf
+    assert vision.angle_for(0.2) < 90 < vision.angle_for(0.8)   # left of the picture -> smaller angle
+    assert vision.angle_for(0.0, hfov=60) == 60
 
 
 def test_biggest_and_summary():

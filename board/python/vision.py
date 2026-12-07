@@ -21,10 +21,11 @@ Geometry: x is a box's horizontal center, 0 at the left edge of the image, 1 at
 the right ("left" means the left of the picture, which is the elf's left when it
 faces the room at 90). angle_for() turns x into the servo angle that faces that
 person: 90 at the center of the frame, off by the person's bearing
-atan((x - 0.5) * 2 * tan(HFOV / 2)), clamped to 0..180. A bigger servo angle turns
-the elf counterclockwise seen from above, i.e. to its left (results/servo_yaw.csv:
-+90 commanded gave +83 deg of CCW yaw), so a person on the left needs a bigger
-angle. With a ~60 deg webcam the elf can only face 60..120: people outside that
+atan((x - 0.5) * 2 * tan(HFOV / 2)), clamped to 0..180. TURN_SIGN says which way:
+a bigger servo angle turns the elf counterclockwise seen from above
+(results/servo_yaw.csv), which suggested +1 (a person on the left -> a bigger angle),
+but on the real elf +1 turned it away from the person, so it is -1 (tested
+2026-12-06: a person on the left of the picture -> a smaller angle). With a ~60 deg webcam the elf can only face 60..120: people outside that
 cone aren't in the picture.
 
 The pure functions (where, angle_for, biggest, summary) need nothing but the
@@ -49,7 +50,7 @@ PERSON = 0                  # COCO class id
 WIDTH, HEIGHT = 640, 480    # camera frame
 SETTLE_S = 1.0              # after opening: let auto exposure settle
 HFOV_DEG = 60.0             # webcam's horizontal field of view (check it: README)
-TURN_SIGN = 1               # +1: person on the left -> bigger servo angle (see above)
+TURN_SIGN = -1              # -1: person on the left -> smaller servo angle (tested on the elf, see above)
 THREADS = 4                 # onnxruntime threads (all 4 cores; YOLO never runs while the LLM generates)
 
 

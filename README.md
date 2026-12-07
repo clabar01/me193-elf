@@ -41,7 +41,13 @@ Deploy (does not change the board's default app):
 
 ```bash
 board/deploy_board.sh                       # board at arduino@airfour.local
+board/deploy_board.sh --python              # Python change only: ~20 s, no sketch reflash
 ```
+
+The full deploy recompiles and reflashes the sketch (a few minutes, then power-cycle the
+board). `--python` copies only `board/python/` and restarts the app's container, and
+the sketch keeps running. It needs the full deploy when the sketch, `app.yaml` or
+`requirements.txt` changed.
 
 On another network, put the board's SSH target in `board/.board` (not in git):
 `echo arduino@10.247.137.88 > board/.board`. Delete the file to go back to `airfour.local`;
@@ -252,10 +258,12 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
   The reply is "I see 2 people: left, center", "I see no people", or "I see nothing: my
   camera isn't working (...)".
 - **`follow(on)`:** about once a second, take a frame, pick the biggest person box
-  (probably the nearest person), and turn to `90 - atan((x - 0.5) * 2 * tan(HFOV/2))`,
+  (probably the nearest person), and turn to `90 + atan((x - 0.5) * 2 * tan(HFOV/2))`,
   clamped to 0..180. The servo only moves if the new angle is 3 degrees or more from the
-  last one. A bigger servo angle turns the elf counterclockwise (`servo_yaw.csv`), so a
-  person on the left of the picture means a bigger angle. `HFOV_DEG` is 60, a typical
+  last one. The direction is `TURN_SIGN = -1`, set on the real elf: the first try, +1,
+  turned it away from the person. That was a guess from the servo test (a bigger angle
+  turns the elf counterclockwise), so a person on the left of the picture now means a
+  smaller angle. `HFOV_DEG` is 60, a typical
   webcam, until it is measured. With that, the elf only turns between 60 and 120,
   because people outside that range aren't in the picture.
 - **When follow ends:** after 60 s, on `stop following`, `follow(off)`, `stop`, or a
