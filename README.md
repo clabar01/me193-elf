@@ -231,7 +231,7 @@ new alarm.
 
 ### Camera: look and follow
 
-The webcam sits on the base facing the room and does **not** turn with the elf. It is on
+The webcam is mounted on the elf and turns with it (so follow uses relative steps). It is on
 the board's USB-C through a powered hub, so the board has to be the USB host: the
 hub plugs into the board, and the hub's power supply powers the board. When the board
 is plugged into the Mac instead, it is a USB *device* and sees no webcam (`lsusb` is
@@ -258,15 +258,21 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
   picture, from the camera's view. That is the elf's own left and right when it faces the room at 90.
   The reply is "I see 2 people: left, center", "I see no people", or "I see nothing: my
   camera isn't working (...)".
-- **`follow(on)`:** about once a second, take a frame, pick the biggest person box
-  (probably the nearest person), and turn to `90 + atan((x - 0.5) * 2 * tan(HFOV/2))`,
-  clamped to 0..180. The servo only moves if the new angle is 3 degrees or more from the
-  last one. The direction is `TURN_SIGN = -1`, set on the real elf: the first try, +1,
-  turned it away from the person. That was a guess from the servo test (a bigger angle
-  turns the elf counterclockwise), so a person on the left of the picture now means a
-  smaller angle. `HFOV_DEG` is 60, a typical
-  webcam, until it is measured. With that, the elf only turns between 60 and 120,
-  because people outside that range aren't in the picture.
+- **`follow(on)`:** the camera is on the elf and turns with it, so a person's x in the
+  picture is relative to where the elf faces now. Follow is therefore a closed loop
+  of small relative steps. About once a second it takes a frame, picks the biggest
+  person box (probably the nearest person), and turns to
+  `servo + TURN_SIGN * K * (0.5 - x) * HFOV`, clamped to 0..180. K is 0.5, so each step
+  goes only half way and doesn't overshoot; the next frame corrects the rest.
+  It doesn't move while the person is within 0.08 of the center. After each step it
+  waits for the servo to stop, plus 0.3 s, and throws away the buffered frames, so
+  the next decision uses a frame taken after the servo stopped.
+  `TURN_SIGN = +1` was set on the real elf: "turn to 150" turns it to the left as seen
+  from behind the camera, so a person on the left of the picture (x < 0.5) increases
+  the angle. `HFOV_DEG` is 60, a typical webcam, until it is measured; with K = 0.5
+  that only sets the step size. The first version mapped x to an absolute angle
+  (`90 + bearing`) as if the camera were fixed on the base, so once the elf faced you,
+  you were centered and it turned back to 90.
 - **When follow ends:** after 60 s, on `stop following`, `follow(off)`, `stop`, or a
   camera error. A reply says why ("stopped following (60 s are up)"). Saying `follow me`
   again restarts the 60 s.
@@ -278,12 +284,12 @@ empty and `/sys/class/typec/port0/data_role` says `host [device]`).
   the LLM is planning.
 - **Debugging follow:** `/snapshot` takes one frame and saves it as a JPEG on the board
   only, in `~/ArduinoApps/me193_elf/snapshots/` (`latest.jpg`, plus the last 20 by
-  time). The JPEG shows each person's box and x, the angle follow would turn to (the
-  biggest box is marked TARGET), the center line (90), and a blue line where the servo
-  points now. Only text goes over MQTT. To copy it to the Mac, run
+  time). The JPEG shows each person's box and x, the step follow would take and the angle (the
+  biggest box is marked TARGET), the center line and the no-step band, and the
+  current servo angle. Only text goes over MQTT. To copy it to the Mac, run
   `scp arduino@airfour.local:ArduinoApps/me193_elf/snapshots/latest.jpg ~/Desktop/`.
   Every follow step is also logged on the board, for example "follow: person x=0.310
-  (left, biggest of 1) -> 72 deg, turning; servo was 90". To read the log, run
+  (biggest of 1), off center +0.190 -> step +5.7 deg: 90 -> 96, turning". To read the log, run
   `ssh arduino@airfour.local docker logs --tail 80 me193_elf-main-1`.
 - **Qwen doesn't pick the camera skills:** it got 0 of the 3 camera tests on the Mac (Llama
   got 2), even with one `look` example and several wordings tried. So `follow me`,

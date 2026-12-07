@@ -15,23 +15,27 @@ def test_where():
         ["left", "left", "center", "center", "center", "right", "right"]
 
 
-def test_angle_for():
-    assert vision.angle_for(0.5) == 90
-    assert vision.angle_for(0.0, hfov=60, sign=1) == 120    # left edge: half the field of view
-    assert vision.angle_for(1.0, hfov=60, sign=1) == 60
-    assert vision.angle_for(0.25, hfov=60, sign=1) == 106   # atan(0.5 * tan 30) = 16.1 deg, not 15
-    assert vision.angle_for(0.0, hfov=179, sign=1) == 180 and vision.angle_for(1.0, hfov=179, sign=1) == 0
-    assert vision.TURN_SIGN == -1                           # set on the real elf
-    assert vision.angle_for(0.2) < 90 < vision.angle_for(0.8)   # left of the picture -> smaller angle
-    assert vision.angle_for(0.0, hfov=60) == 60
+def test_follow_step():
+    assert vision.TURN_SIGN == 1                                    # "turn to 150" turns the elf left
+    assert vision.follow_step(0.2, 90) == (99, 9.0)                 # left of the picture -> bigger angle
+    new, step = vision.follow_step(0.8, 90)
+    assert new == 81 and abs(step + 9.0) < 1e-9                     # 0.5 * -0.3 * 60
+    assert vision.follow_step(0.5, 120) == (120, 0.0)               # centered: no step
+    assert vision.follow_step(0.43, 120) == (120, 0.0)              # inside the center band
+    assert vision.follow_step(0.4, 120)[1] > 0                      # just outside it
+    assert vision.follow_step(0.0, 175) == (180, 15.0)              # clamped
+    assert vision.follow_step(1.0, 3)[0] == 0
 
 
-def test_x_for_inverts_angle_for():
-    for sign in (1, -1):
-        for x in (0.1, 0.3, 0.5, 0.7, 0.9):
-            a = vision.angle_for(x, sign=sign)
-            assert abs(vision.x_for(a, sign=sign) - x) < 0.02       # angle is rounded to 1 deg
-    assert vision.x_for(0) is None and vision.x_for(180) is None    # outside the picture
+def test_follow_converges_without_overshoot():
+    """Simulated elf: a person 30 deg to the left (camera turns with the elf)."""
+    person, servo, hfov = 120.0, 90, vision.HFOV_DEG
+    for _ in range(10):
+        x = 0.5 - (person - servo) / hfov                           # where they appear in the picture
+        new, _ = vision.follow_step(x, servo)
+        assert servo <= new <= person                               # always toward them, never past
+        servo = new
+    assert abs(person - servo) <= vision.CENTER_BAND * hfov         # ends inside the band
 
 
 def test_snapshot_drawn_and_saved(tmp_path=None):

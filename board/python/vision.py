@@ -3,8 +3,8 @@
 Used by main.py for look() and follow(). Nothing here sends images anywhere:
 frames live only in this process's memory and are dropped after detection.
 
-Camera: the webcam is fixed on the base facing the room (it does not turn with the
-elf), on the board's USB through a powered hub. It is opened like the finger lock's
+Camera: the webcam is mounted on the elf and turns with it (on the board's USB
+through a powered hub). It is opened like the finger lock's
 board_camera.py: OpenCV V4L2, YUYV, 640x480, auto exposure given time to settle.
 Unlike the lock, exposure is not locked afterwards: the lock had to match its
 training images, while a pretrained person detector copes with whatever auto
@@ -18,23 +18,25 @@ Model: the pretrained COCO YOLOv8n from the minifig project, exported to ONNX at
 threshold, NMS in numpy) are here, so the board needs no ultralytics or torch.
 
 Geometry: x is a box's horizontal center, 0 at the left edge of the image, 1 at
-the right ("left" means the left of the picture, which is the elf's left when it
-faces the room at 90). angle_for() turns x into the servo angle that faces that
-person: 90 at the center of the frame, off by the person's bearing
-atan((x - 0.5) * 2 * tan(HFOV / 2)), clamped to 0..180. TURN_SIGN says which way:
-a bigger servo angle turns the elf counterclockwise seen from above
-(results/servo_yaw.csv), which suggested +1 (a person on the left -> a bigger angle),
-but on the real elf +1 turned it away from the person, so it is -1 (tested
-2026-12-06: a person on the left of the picture -> a smaller angle). With a ~60 deg webcam the elf can only face 60..120: people outside that
-cone aren't in the picture.
+the right. Because the camera turns with the elf, x says where a person is
+relative to where the elf faces now, not in the room; so follow is a closed
+loop of small relative steps (follow_step):
+    new_angle = servo + TURN_SIGN * FOLLOW_K * (0.5 - x) * HFOV_DEG
+clamped to 0..180, and no step at all while |x - 0.5| < CENTER_BAND. FOLLOW_K
+(0.5) only goes half way per step, so it doesn't overshoot (the angle per pixel
+is approximate, and the person may move); the next frame corrects the rest.
+TURN_SIGN = +1 from the real elf: "turn to 150" turns it to the left as seen from
+behind the camera, so a person on the left of the picture (x < 0.5) must
+increase the angle. (An earlier absolute mapping, angle = 90 + bearing, assumed
+a camera fixed on the base and sent the elf back to 90 once it faced you.)
 
 Debug snapshot (main.py "/snapshot"): draw() puts the person boxes, each one's
-x and the angle follow would command, the frame's center line and where the
-servo points now onto a frame, and save_snapshot() writes it as a JPEG in
+x and the step follow would take from the current servo angle, and the center
+band onto a frame, and save_snapshot() writes it as a JPEG in
 SNAPSHOT_DIR on the board (the app's snapshots/ folder). It is never sent
 anywhere; copy it off the board with scp.
 
-The pure functions (where, angle_for, x_for, biggest, summary) need nothing but the
+The pure functions (where, follow_step, biggest, summary) need nothing but the
 standard library, so tests run without numpy, OpenCV or onnxruntime.
 
     python3 vision.py --bench IMAGE [--runs N]   timing on the board (JSON)
@@ -56,7 +58,9 @@ PERSON = 0                  # COCO class id
 WIDTH, HEIGHT = 640, 480    # camera frame
 SETTLE_S = 1.0              # after opening: let auto exposure settle
 HFOV_DEG = 60.0             # webcam's horizontal field of view (check it: README)
-TURN_SIGN = -1              # -1: person on the left -> smaller servo angle (tested on the elf, see above)
+TURN_SIGN = +1              # +1: person on the left of the picture -> bigger angle (tested on the elf, see above)
+FOLLOW_K = 0.5              # fraction of the person's offset turned per step
+CENTER_BAND = 0.08          # |x - 0.5| below this: centered, don't move
 SNAPSHOT_DIR = Path(__file__).resolve().parent.parent / "snapshots"    # on the board: ~/ArduinoApps/me193_elf/snapshots
 SNAPSHOT_KEEP = 20          # older snapshots are deleted
 THREADS = 4                 # onnxruntime threads (all 4 cores; YOLO never runs while the LLM generates)
@@ -69,19 +73,14 @@ def where(x):
     return "left" if x < 1 / 3 else "right" if x > 2 / 3 else "center"
 
 
-def angle_for(x, hfov=HFOV_DEG, sign=TURN_SIGN):
-    """Servo angle that faces a person whose box center is at x (0..1)."""
-    bearing = math.degrees(math.atan((x - 0.5) * 2 * math.tan(math.radians(hfov) / 2)))
-    return int(round(max(0.0, min(180.0, 90.0 - sign * bearing))))
-
-
-def x_for(angle, hfov=HFOV_DEG, sign=TURN_SIGN):
-    """Inverse of angle_for: where in the picture (0..1) a servo angle points,
-    or None if that is outside the picture."""
-    bearing = (90.0 - angle) / sign
-    if abs(bearing) >= hfov / 2:
-        return None
-    return 0.5 + math.tan(math.radians(bearing)) / (2 * math.tan(math.radians(hfov) / 2))
+def follow_step(x, servo, k=FOLLOW_K, hfov=HFOV_DEG, band=CENTER_BAND, sign=TURN_SIGN):
+    """One closed-loop step: (new servo angle, step in degrees before clamping).
+    Inside the center band: (servo, 0.0)."""
+    off = 0.5 - x
+    if abs(off) < band:
+        return servo, 0.0
+    step = sign * k * off * hfov
+    return int(round(max(0.0, min(180.0, servo + step)))), step
 
 
 def biggest(people):
@@ -247,15 +246,18 @@ class Eyes:
         if self.cap is None:
             self.cap, self.device = open_camera(self.log)
 
-    def look(self, keep_open=False, with_frame=False):
+    def look(self, keep_open=False, with_frame=False, drop=1):
         """One fresh frame -> {count, people, summary, device, timing}. Raises CameraError.
-        with_frame: return (result, frame) instead, for a snapshot."""
+        with_frame: return (result, frame) instead, for a snapshot.
+        drop: buffered frames thrown away first (more after the servo moved, so the
+        frame used was taken after it stopped)."""
         with self.lock:
             t0 = time.perf_counter()
             try:
                 self._ensure()
                 t1 = time.perf_counter()
-                self.cap.grab()                     # drop the frame waiting in the buffer
+                for _ in range(drop):
+                    self.cap.grab()                 # drop frames waiting in the buffer
                 ok, frame = self.cap.read()
                 if not ok or frame is None:
                     self._close()
@@ -301,14 +303,11 @@ def draw(frame, people, servo_deg=None):
         cv2.putText(img, s, (x, y), font, scale, (0, 0, 0), 3, aa)
         cv2.putText(img, s, (x, y), font, scale, color, 1, aa)
 
-    cv2.line(img, (w // 2, 0), (w // 2, h), (200, 200, 200), 1, aa)     # x = 0.5 -> 90 deg
+    cv2.line(img, (w // 2, 0), (w // 2, h), (200, 200, 200), 1, aa)     # where the elf faces
+    for bx in (0.5 - CENTER_BAND, 0.5 + CENTER_BAND):                    # no step inside the band
+        cv2.line(img, (int(bx * w), 44), (int(bx * w), h), (255, 200, 0), 1, aa)
     for i in (1, 2):                                                     # left / center / right
         cv2.line(img, (w * i // 3, h - 12), (w * i // 3, h), (200, 200, 200), 1)
-    if servo_deg is not None:                                            # where the elf points now
-        sx = x_for(servo_deg)
-        if sx is not None:
-            cv2.line(img, (int(sx * w), 0), (int(sx * w), h), (255, 200, 0), 2, aa)
-            text(f"servo now {servo_deg}", (int(sx * w) + 4, 70), (255, 200, 0))
     target = biggest(people)
     for p in people:
         color = (0, 255, 0) if p is target else (0, 200, 255)
@@ -316,14 +315,15 @@ def draw(frame, people, servo_deg=None):
         x1, y1 = int((p["x"] + p["w"] / 2) * w), int((p["y"] + p["h"] / 2) * h)
         cv2.rectangle(img, (x0, y0), (x1, y1), color, 2)
         cv2.line(img, (int(p["x"] * w), y0), (int(p["x"] * w), y1), color, 1, aa)
-        label = f"x={p['x']:.2f} -> {angle_for(p['x'])} deg" + (" TARGET" if p is target else "")
-        text(label, (x0, y0 - 6), color)
+        new, step = follow_step(p["x"], servo_deg if servo_deg is not None else 90)
+        text(f"x={p['x']:.2f}" + (" TARGET" if p is target else ""), (x0, y0 - 24), color)
+        text(f"step {step:+.1f}" + (f" -> {new}" if servo_deg is not None else ""), (x0, y0 - 6), color)
         text(f"{p['where']}, conf {p['conf']:.2f}", (x0 + 4, y1 - 6), color, 0.45)
     cv2.rectangle(img, (0, 0), (w, 44), (0, 0, 0), -1)                   # header band
     text(f"{summary(people)}   {time.strftime('%Y-%m-%d %H:%M:%S')}   (camera image as captured, not mirrored)",
          (6, 17), (255, 255, 255), 0.45)
-    text(f"TURN_SIGN {TURN_SIGN:+d}, HFOV {HFOV_DEG:g}: left edge -> {angle_for(0.0)} deg, "
-         f"center -> 90, right edge -> {angle_for(1.0)} deg", (6, 37), (255, 255, 255), 0.45)
+    text(f"servo now {servo_deg}; step = {TURN_SIGN:+d} * {FOLLOW_K:g} * (0.5 - x) * {HFOV_DEG:g}, "
+         f"none inside the blue band (|x - 0.5| < {CENTER_BAND:g})", (6, 37), (255, 255, 255), 0.45)
     return img
 
 

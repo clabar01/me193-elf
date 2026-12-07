@@ -111,20 +111,23 @@ alert); then it stays armed. Every trigger counts in naughty_count, which is in
 /status and kept in data/guard.json across restarts. "stop" doesn't touch guard
 mode. The alarm scrolls over whatever a plan is showing.
 
-Camera (vision.py): the webcam is fixed on the base facing the room, so it
-doesn't turn with the elf. YOLO and the LLM never run at the same time: they
+Camera (vision.py): the webcam is mounted on the elf and turns with it. YOLO and the LLM never run at the same time: they
 take turns on cpu_turn (the LLM call holds it while generating; a YOLO frame
 holds it while it runs). A frame takes ~1 s for look (opening the camera
 and letting exposure settle) and well under that while following (camera kept
 open); the README has the measured times.
 
-Follow mode: about once a second (FOLLOW_PERIOD_S), take a frame, pick the
-biggest person box, turn its horizontal center into a servo angle
-(vision.angle_for: 90 at the center of the picture, scaled by the camera's field
-of view, clamped to 0..180) and turn there (if it is FOLLOW_DEADBAND_DEG or more
-from the last angle). Every frame is published to look with "follow": true,
-and every step is logged ("follow: person x=0.31 (left, biggest of 2) -> 72 deg,
-turning; servo was 90").
+Follow mode: a closed loop of small relative steps (the camera turns with the
+elf, so x is relative to where it faces now). About once a second
+(FOLLOW_PERIOD_S), take a frame, pick the biggest person box and step the servo
+by TURN_SIGN * FOLLOW_K * (0.5 - x) * HFOV (vision.follow_step: half the
+offset per step, none while the person is within CENTER_BAND of the center,
+clamped to 0..180). After a step, wait for servo_done, FOLLOW_SETTLE_S more,
+and drop FOLLOW_DROP_FRAMES frames, so the next decision uses a frame taken
+after the servo stopped. Every frame is published to look with "follow": true
+(target, servo, step, angle), and every step is logged ("follow: person
+x=0.310 (biggest of 1), off center +0.190 -> step +5.7 deg: 90 -> 96,
+turning").
 It ends after FOLLOW_S, on "stop following", follow(off), "stop", or a camera
 error, with a reply saying why. Frames are skipped while a plan runs or the LLM
 is thinking. Guard mode stays off while following: following turns guard off
@@ -188,7 +191,8 @@ GUARD_FILE = Path(__file__).resolve().parent.parent / "data" / "guard.json"
 GUARD_OFF_WORDS = ("disarm", "guard off")   # exact fast paths, see on_message
 FOLLOW_S = 60.0             # follow mode stops by itself after this
 FOLLOW_PERIOD_S = 1.0       # one frame (and maybe one turn) per this
-FOLLOW_DEADBAND_DEG = 3     # don't turn for less than this (one servo step)
+FOLLOW_SETTLE_S = 0.3       # after the servo stops: let the elf stop wobbling before the next frame
+FOLLOW_DROP_FRAMES = 4      # after a turn, frames thrown away (taken while it moved)
 RECORD_RE = re.compile(r"^/record ([A-Za-z0-9_-]{1,30}) (\d{1,2})$")
 RECORD_COLS = ["t", "ax", "ay", "az", "gx", "gy", "gxy_peak", "adev_peak", "moving"]
 CLIENT_ID = f"me193-elf-{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
@@ -602,7 +606,7 @@ def sweep(epoch):
 
 # ---------- camera: look and follow ----------
 
-def look_now(keep_open=False, wait_s=LLM_TIMEOUT_S):
+def look_now(keep_open=False, wait_s=LLM_TIMEOUT_S, drop=1):
     """One YOLO frame, never while the LLM generates. Returns vision's result,
     {"error": ...} if the camera or model failed, or None if the LLM kept the CPU
     for wait_s."""
@@ -610,7 +614,7 @@ def look_now(keep_open=False, wait_s=LLM_TIMEOUT_S):
     if not got:
         return None
     try:
-        res = eyes.look(keep_open=keep_open)
+        res = eyes.look(keep_open=keep_open, drop=drop)
     except Exception as e:                      # CameraError, a broken model, ...
         logger.warning(f"look failed: {e}")
         res = {"error": str(e)}
@@ -651,8 +655,10 @@ def snapshot():
         return
     finally:
         cpu_turn.release()
-    seen = "; ".join(f"x={p['x']:.2f} ({p['where']}) -> {vision.angle_for(p['x'])} deg"
-                     for p in res["people"]) or "no people"
+    def step_text(p):
+        new, step = vision.follow_step(p["x"], servo)
+        return f"x={p['x']:.2f} ({p['where']}) -> step {step:+.1f} deg -> {new}"
+    seen = "; ".join(step_text(p) for p in res["people"]) or "no people"
     msg = f"snapshot saved on the board: snapshots/{path.name} (also latest.jpg). {seen}; servo now {servo}"
     logger.info(msg)
     client.publish(REPLY_TOPIC, msg, qos=1)
@@ -692,47 +698,68 @@ def stop_follow(why):
         return True
 
 
+def follow_step_turn(angle, stop_ev):
+    """Turn to angle and wait for servo_done (or stop), then let the elf settle."""
+    with lock:
+        start = elf["servo"]
+    servo_done.clear()
+    try:
+        Bridge.call("servo_to", angle)
+    except Exception as e:
+        logger.warning(f"follow: servo_to failed: {e}")
+        return
+    timeout = abs(angle - start) / SERVO_DEG_PER_S + 3.0
+    t = time.monotonic()
+    if not servo_done.wait(timeout):
+        logger.warning(f"follow: no servo_done within {timeout:.1f} s")
+    stop_ev.wait(FOLLOW_SETTLE_S)
+    logger.info(f"follow: servo stopped at {angle} after {time.monotonic() - t:.2f} s (incl. settle)")
+
+
 def follow_loop(stop_ev):
-    why, last_angle, frames = f"{FOLLOW_S:.0f} s are up", None, 0
+    why, frames, turns, moved = f"{FOLLOW_S:.0f} s are up", 0, 0, True
     try:
         while not stop_ev.is_set() and time.monotonic() < follow["until"]:
             t0 = time.monotonic()
             with lock:
                 busy = elf["activity"] is not None      # a plan runs or the LLM thinks: skip
-            res = None if busy else look_now(keep_open=True, wait_s=0)
+            res = None
+            if busy:
+                logger.info("follow: frame skipped (a plan or the LLM is busy)")
+            else:
+                res = look_now(keep_open=True, wait_s=0, drop=FOLLOW_DROP_FRAMES if moved else 1)
+                if res is None:
+                    logger.info("follow: frame skipped (the LLM has the CPU)")
             if res is not None and "error" in res:
                 why = f"camera error: {res['error']}"
                 break
-            if res is None:
-                logger.info("follow: frame skipped (a plan or the LLM is busy)")
+            moved = False
             if res is not None:
                 frames += 1
-                target, angle = vision.biggest(res["people"]), None
+                target, new, step = vision.biggest(res["people"]), None, 0.0
                 with lock:
-                    servo_was = elf["servo"]
+                    servo = elf["servo"]
                 if not target:
-                    logger.info(f"follow: no person; servo stays at {servo_was}")
-                if target:
-                    angle = vision.angle_for(target["x"])
-                    step = (f"follow: person x={target['x']:.3f} ({target['where']}, biggest of "
-                            f"{res['count']}) -> {angle} deg")
-                    if last_angle is None or abs(angle - last_angle) >= FOLLOW_DEADBAND_DEG:
-                        try:
-                            Bridge.call("servo_to", angle)
-                            last_angle = angle
-                            logger.info(f"{step}, turning; servo was {servo_was}")
-                        except Exception as e:
-                            logger.warning(f"{step}: servo_to failed: {e}")
+                    logger.info(f"follow: no person; servo stays at {servo}")
+                else:
+                    new, step = vision.follow_step(target["x"], servo)
+                    line = (f"follow: person x={target['x']:.3f} (biggest of {res['count']}), off center "
+                            f"{0.5 - target['x']:+.3f} -> step {step:+.1f} deg: {servo} -> {new}")
+                    if new == servo:
+                        logger.info(line + (", in the center band: not turning" if step == 0
+                                            else ", at the limit or under 1 deg: not turning"))
                     else:
-                        logger.info(f"{step}, within {FOLLOW_DEADBAND_DEG} deg of {last_angle}: not turning")
-                publish_look(res, follow=True, target=target, angle=angle)
+                        logger.info(line + ", turning")
+                        follow_step_turn(new, stop_ev)
+                        turns, moved = turns + 1, True
+                publish_look(res, follow=True, target=target, servo=servo, step=round(step, 1), angle=new)
             stop_ev.wait(max(0.0, FOLLOW_PERIOD_S - (time.monotonic() - t0)))
         if stop_ev.is_set():
             why = follow["why"] or "stopped"
     finally:
         eyes.close()
     client.publish(REPLY_TOPIC, f"stopped following ({why})", qos=1)
-    logger.info(f"follow ended: {why}, {frames} frames")
+    logger.info(f"follow ended: {why}, {frames} frames, {turns} turns")
 
 
 def current_yaw():
