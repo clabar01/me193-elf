@@ -204,7 +204,18 @@ only 15.9 deg/s and 0.051 g, so the rotation threshold sits between it and norma
 deg/s, 2.7x the sweep). One pickup tilted only 14 deg, under the requested 20, but
 rotation and jolt caught it. Replaying the takes through `guard.py` gives no triggers on
 still or sweep, and a trigger at the first event of each pickup and shake take.
-Everyday bumps to the desk weren't recorded. If they set it off, raise `GXY_DPS` first.
+
+**End-to-end test on the board (2026-12-06, JBL Go 4):** four deliberate touches each
+triggered the alarm (siren and voice from the Go 4, "PUT ME DOWN", a `triggered` alert)
+and each cleared after 5 s still. The lightest touches only reached 0.06-0.07 g and
+13 deg/s, so the thresholds catch even gentle handling. Then about 8 minutes of tapping the
+desk next to the elf and typing beside it, without touching the elf, gave no triggers.
+The thresholds stayed as above. If an everyday bump ever does set it off, raise
+`GXY_DPS` first.
+
+**Demo setup:** keep the speaker off the surface the elf stands on, so the siren can't
+shake the elf. Otherwise the vibration could keep it from counting as still, or set off a
+new alarm.
 
 ### Speed on the board
 
