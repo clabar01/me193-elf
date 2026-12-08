@@ -28,6 +28,12 @@ Fast paths (answered at once, never sent to the LLM):
                            to servo_test: {"step", "commanded_deg", "commanded_change_deg",
                            "yaw_change_deg", "yaw_std_deg", "ts"} (changes are from
                            the first 90). tools/servo_yaw_test.py saves them as CSV.
+    exactly "/zero"      -> (queued like /servo_test, no LLM) re-align the reported yaw to
+                           the servo's current angle, for after the elf was moved or
+                           set up: yaw_offset_deg = servo - IMU yaw, so yaw_deg = servo
+                           now. Reply "zeroed: yaw <servo> deg (IMU <raw> deg from boot)".
+                           Not saved: an app restart goes back to 90 + IMU yaw (right
+                           unless the elf was moved by hand since the sketch booted).
     exactly "/snapshot"  -> (queued like /look, no LLM) debug: one frame with the
                            person boxes, each one's x, the angle follow would
                            command and where the servo points now drawn on it,
@@ -112,8 +118,11 @@ Status JSON:
     {"type": "heartbeat" | "status",
      "state": "calibrating" | "idle" | "thinking" | "busy" | "no_imu",
      "uptime_s": <s since this app started>, "last_command": <text or null>,
-     "yaw_deg": <-180..180, CCW positive looking down on the board, or null>,
-     "yaw_total_deg": <unwrapped>, "gyro_bias_dps": ..., "cal_std_dps": ...,
+     "yaw_deg": <0..360 on the servo's scale: 90 + the IMU yaw (boot = 90, turn_to 150
+                 -> ~150; heading.py), moved by "/zero"; or null>,
+     "yaw_rel_deg": <-180..180, the IMU yaw from boot, CCW positive looking down>,
+     "yaw_offset_deg": <added to the IMU yaw: 90, or what "/zero" set>,
+     "yaw_total_deg": <unwrapped IMU yaw from boot>, "gyro_bias_dps": ..., "cal_std_dps": ...,
      "i2c": {"wire": ["0x68", ...], "wire1": [...]} (null until the sketch's first scan),
      "imu_bus": "Wire" | "Wire1" | null, "imu_addr": "0x68" | null,
      "servo_deg": <last angle the servo reached, 90 after boot>,
@@ -201,6 +210,7 @@ from arduino.app_utils import App, Bridge, Logger
 
 import fun
 import guard
+import heading
 import planner
 import view as liveview
 import vision
@@ -275,6 +285,7 @@ elf = {
     "imu_bus": None,
     "imu_addr": None,
     "servo": 90,            # the sketch centers it at boot
+    "yaw_offset": heading.BOOT_OFFSET_DEG,  # yaw_deg = offset + IMU yaw; "/zero" sets it
     "camera": None,         # the last frame's {device, count, timing, error, ts}
 }
 mqtt_up = threading.Event()
@@ -342,7 +353,9 @@ def status_dict(kind):
         "state": state,
         "uptime_s": round(time.monotonic() - START, 1),
         "last_command": s["last_command"],
-        "yaw_deg": round(wrap180(s["yaw"]), 1) if tracking else None,
+        "yaw_deg": heading.heading(s["yaw"], s["yaw_offset"]) if tracking else None,
+        "yaw_rel_deg": round(wrap180(s["yaw"]), 1) if tracking else None,
+        "yaw_offset_deg": round(s["yaw_offset"], 1),
         "yaw_total_deg": round(s["yaw"], 1) if tracking else None,
         "gyro_bias_dps": None if s["bias"] is None else round(s["bias"], 3),
         "cal_std_dps": None if s["cal_std"] is None else round(s["cal_std"], 3),
@@ -543,7 +556,7 @@ def on_message(client, userdata, msg):
         elif fun.is_sing(text):
             commands.put("/sing")                   # runs in the worker, after any plan
             return
-        elif text in ("/servo_test", "/sweep", "/look", "/snapshot") or SERVO_RAW_RE.match(text):
+        elif text in ("/servo_test", "/sweep", "/look", "/snapshot", "/zero") or SERVO_RAW_RE.match(text):
             commands.put(text)                      # runs in the worker, after any plan
             return
         elif exact in GUARD_OFF_WORDS:              # safety-critical: never the LLM
@@ -976,6 +989,20 @@ def people_text(res):
     return res["summary"]
 
 
+def zero_yaw():
+    """/zero: make the reported yaw equal the servo's current angle (heading.py)."""
+    raw = yaw_now()
+    if raw is None:
+        publish_reply("Can't zero: no IMU yaw right now")
+        return
+    with lock:
+        servo = elf["servo"]
+        elf["yaw_offset"] = heading.zero_offset(raw, servo)
+        offset = elf["yaw_offset"]
+    logger.info(f"/zero: servo {servo}, IMU yaw {raw:.1f} -> offset {offset:.1f}")
+    publish_reply(f"zeroed: yaw {heading.heading(raw, offset):g} deg (IMU {wrap180(raw):.1f} deg from boot)")
+
+
 def servo_raw(angle):
     """Debug: one jump to angle, no easing or steps (sketch servo_raw), then reply."""
     if not 0 <= angle <= 180:
@@ -1246,6 +1273,8 @@ def worker():
                 with lock:
                     elf["activity"] = "busy"
                 servo_raw(int(SERVO_RAW_RE.match(text).group(1)))
+            elif text == "/zero":
+                zero_yaw()
             elif text == "/snapshot":
                 with lock:
                     elf["activity"] = "busy"

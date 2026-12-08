@@ -109,7 +109,8 @@ both import it.
   queued commands, clears the matrix and stops the servo where it is; `guard on` arms
   guard mode, and `disarm` or `guard off` turns it off at once; `follow me` and
   `stop following` start and end follow mode; `/look` runs one look; `/snapshot` saves
-  a debug picture on the board (below); `/servo_test`
+  a debug picture on the board (below); `/zero` re-aligns the reported yaw to the
+  servo's angle (below); `/servo_test`
   runs the servo vs. yaw test below; `/servo_raw <angle>` jumps the servo there in one
   write (no easing or steps), to tell ticking from the stepping apart from the signal; `/record` and `/sweep` are for recording guard data.
 - **Topic `plan`:** every LLM command publishes `{"command", "raw", "plan", "timing"}`.
@@ -185,6 +186,32 @@ After the fix (`results/servo_yaw_hwpwm_hold.csv`): 0° measured -96.7° and 180
 +89.6°, back at 90 within 0.8°, drift after `servo_done` under 0.8°, yaw std 0.003-0.005,
 gain 1.035. The 0 side turns further than the 180 side. That's the servo itself with the
 500-2500 µs pulse range, which spans 8% more than the Servo library's 544-2400 µs.
+
+### Yaw on the servo's scale, and `/zero`
+
+The reported yaw uses the same scale as `turn_to`. The elf boots facing forward with
+the servo at 90, so `yaw_deg` = 90 + the IMU yaw, wrapped to 0..360
+(`board/python/heading.py`). "turn to 150" then "what's your yaw?" answers about 150.
+The IMU yaw is CCW positive looking down, and a bigger servo angle turns the elf CCW,
+so the signs agree.
+
+- **`/status`:** `yaw_deg` (0..360, servo scale), `yaw_rel_deg` (-180..180, the raw IMU
+  yaw from boot, which was `yaw_deg` before), `yaw_offset_deg` (90, or what `/zero` set)
+  and `yaw_total_deg` (unwrapped IMU yaw from boot, unchanged).
+- **`/zero`** (exact, no LLM, queued after any running plan so the servo has stopped)
+  sets the offset so `yaw_deg` equals the servo's current angle. Use it after moving the
+  elf by hand or setting it up again, with it facing the way the servo angle says. It
+  replies `zeroed: yaw 90 deg (IMU 140.5 deg from boot)`, or `Can't zero: no IMU yaw
+  right now`. The offset isn't saved: an app restart goes back to 90 + IMU yaw. That is
+  right as long as the elf wasn't moved by hand since the sketch booted, because the
+  sketch, not the app, keeps the IMU yaw.
+- **On the board (2026-12-07):** `/zero` at servo 90, then "turn to 150" and "what's your
+  yaw?" about 20 s later answered **136.8**. A run with the boot offset gave 22.8. The
+  rest is drift. This sketch boot's gyro bias was measured while the elf moved
+  (`cal_std_dps` 2.79, where a still boot is under 0.5), so the yaw drifted about -0.73°/s
+  with the elf still (-0.73 x 20 s ≈ -15°). After a power cycle with the elf still for
+  the first 2 s, the drift should drop back to well under a degree per minute. Then
+  `/zero` keeps the answer close to the commanded angle.
 
 ### Guard mode
 
@@ -570,6 +597,7 @@ python tests/test_guard.py                    # guard logic and speaker lookup, 
 python tests/test_vision.py                   # camera geometry (left/center/right, angles), offline
 python tests/test_voice.py                    # voice: text tidying, CPU lock, pitch, stop, offline
 python tests/test_fun.py                      # sing / nice-list matching and greetings, names, verdict, melody, stoppable playback
+python tests/test_heading.py                  # yaw on the servo scale (90 + IMU yaw, 0..360) and /zero
 llama-server -m models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 8081 -np 1 &
 python tools/run_tests.py --label qwen2.5-0.5b --board-rates 16,10.4
 python tools/run_tests.py --label llama3.2-1b  --board-rates 6.9,3.9   # after restarting with Llama

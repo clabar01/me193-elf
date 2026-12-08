@@ -191,6 +191,26 @@ Gyro rate during each jump, logged by the sketch (diagnosis run, then the fixed 
 The 0 side turns further than the 180 side (-96.7 vs +89.6). That is the servo's own response to the 500-2500 µs range, which spans 8% more
 than the Servo library's 544-2400 µs. It hasn't been trimmed.
 
+## Yaw on the servo's scale (`/zero`)
+
+Replies and `/status` now report `yaw_deg` = 90 + the IMU yaw, wrapped to 0..360, so it
+reads on the same scale as `turn_to`. The raw boot-relative yaw is `yaw_rel_deg`.
+`/zero` sets the offset so `yaw_deg` equals the current servo angle. Python only; the
+prompt is unchanged.
+
+| check on the board, 2026-12-07 | servo | answer |
+| --- | --- | --- |
+| boot offset (90), "turn to 150", "what's your yaw?" | 150 | 22.8 |
+| `/zero` at 150 | 150 | 150 |
+| then "turn to 90", "what's your yaw?" (~20 s after `/zero`) | 90 | 69.1 |
+| `/zero` at 90, "turn to 150", "what's your yaw?" (~20 s after) | 150 | 136.8 |
+
+The mapping and sign are right: turns move the reported yaw the commanded way. The leftover
+error is drift. This sketch boot's gyro bias was measured with the elf moving
+(`cal_std_dps` 2.79, where a still boot is under 0.5), so the yaw drifted a steady
+-0.73°/s with the elf still: 20 s x -0.73 ≈ -15°, which matches both answers. A power cycle with the
+elf still for 2 s should fix it. Earlier boots drifted under 0.8° over a whole servo test.
+
 ## Guard mode thresholds
 
 Recorded with the elf assembled and the IMU inside, 2026-12-06 (`results/guard_motion.csv`,
@@ -316,7 +336,10 @@ checks this for both sides and for real fields of view of 40-78°.
 - **Every MCU reflash needs a power-cycle,** and the elf has to stay still for the 2 s
   gyro calibration after boot.
 - **Yaw is integrated from the gyro only.** There is no magnetometer, so it drifts slowly
-  over long periods and restarts at 0 on every boot.
+  over long periods. It restarts at 90 (the servo's boot angle) on every boot, and `/zero` re-aligns it
+  to the servo by hand. It assumes the elf faces the way the servo angle says. A boot
+  where the elf moved during the 2 s calibration drifts fast (-0.73°/s measured), and
+  `/zero` only hides that for a few seconds: power-cycle instead.
 - **The voice adds delay.** A reply is heard 0.4-1.5 s after it is published (more on a
   busy board). Long replies are cut at 160 characters, and at most 4 lines wait to be
   spoken. If the speaker is off, replies are silent: there is no other way to hear them.
