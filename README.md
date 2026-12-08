@@ -407,6 +407,48 @@ background at startup. The CPU matters: with the live view on (YOLO at 3 fps), t
 replies took about 3.5x as long (1.5-5.4 s). espeak-ng was the planned fallback if Piper
 had been too slow; it wasn't needed (and isn't installed).
 
+### Web control panel (`web/control.html`)
+
+A single-file page for driving the elf from a browser or phone. It connects to
+test.mosquitto.org with mqtt.js (from a CDN), sends commands to `ME193/q/ceci/cmd`, and
+listens on `reply`, `status`, `plan`, `alert`, `look` (and `fred`, for Fred's command).
+
+- **Talk:** hold the big mic button and speak, then let go to send (or tap once, speak, and
+  tap again). The recognized text is shown and then published. There's also a text box.
+  If the browser has no speech recognition, the button is disabled and you type instead.
+- **Quick commands:** Fred's command, "what's your yaw?", "turn to 150", `/sweep`,
+  "guard on", disarm, `/look`, "follow me", `/status`, and stop.
+- **Shows:** replies as chat bubbles; a status panel (state, yaw, servo angle, guard,
+  naughty_count, whether the LLM is warm, and how old the status is); each plan's steps,
+  JSON and read/write timing; a big red banner (with a Disarm button) when guard triggers.
+  There's also a connection indicator.
+
+**On a computer:** the mic only works on `localhost` or https, so serve the repo locally:
+
+```
+cd ~/me193-elf && python3 -m http.server
+```
+
+Then open http://localhost:8000/web/control.html. Over http the page uses
+`ws://test.mosquitto.org:8080`.
+
+**On a phone:** GitHub Pages serves it at
+https://clabar01.github.io/me193-elf/web/control.html. Over https the page uses
+`wss://test.mosquitto.org:8081`, because browsers block plain `ws://` from https pages.
+In iPhone Safari, tap Share, then Add to Home Screen, and it opens full screen like an app
+(`web/manifest.webmanifest` plus the icons in `web/`). Speech recognition can be missing in
+a home-screen app on some iOS versions; the page then falls back to typing, and the same
+URL in Safari itself still has the mic.
+
+Add `?prefix=ME193/q/other` to the URL to use a different topic prefix (the tests used a
+throwaway prefix so nothing reached the elf).
+
+**Privacy:** speech recognition is done by the browser, and Safari and Chrome may send
+your audio to Apple or Google to transcribe it. That's unlike the elf itself, which runs the
+LLM, the camera and its voice fully offline. Only the recognized text goes over MQTT, and
+like every command it goes through the public test broker, which anyone can read and
+write. The panel adds no new exposure: it can only send what any MQTT client already can.
+
 ### Speed on the board
 
 AirFour reads 16 tok/s and writes 10.4 tok/s with Qwen 0.5B (Llama 1B: 6.9 and 3.9), so:

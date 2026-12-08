@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Elf Control Panel</title>
+<meta name="theme-color" content="#165c3c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Elf">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+<!--
+  ME193 elf control panel: one page, no build step.
+  Talks to the elf through test.mosquitto.org over WebSockets:
+    ws://test.mosquitto.org:8080 when opened over http (localhost),
+    wss://test.mosquitto.org:8081 when opened over https (GitHub Pages).
+  Topics: ME193/q/ceci/{cmd,reply,status,plan,alert,look} (override the prefix
+  with ?prefix=...), plus "fred" for Fred's command.
+  The mic uses the browser's Web Speech API; in Safari and Chrome that may send
+  the audio to Apple or Google. The elf itself never sends audio anywhere.
+-->
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"
+        integrity="sha384-u4uqeACkFcoKl57rBQJHVGDd1pqhW4w8X3WjTu1ZksPdxoLqdt34jpoNkJisE25W"
+        crossorigin="anonymous"></script>
+<style>
+  :root {
+    --pine: #0f3d2a;
+    --pine-2: #165c3c;
+    --pine-3: #1f7a50;
+    --snow: #fffaf2;
+    --card: #fffaf2;
+    --ink: #1d2a24;
+    --muted: #5d6b64;
+    --red: #c8102e;
+    --red-dark: #96091f;
+    --gold: #f2be32;
+    --line: #e7dfcf;
+    --radius: 18px;
+    --tap: 56px;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink);
+    background-color: var(--pine);
+    background-image:
+      radial-gradient(circle at 20px 30px, rgba(255,255,255,.14) 2px, transparent 3px),
+      radial-gradient(circle at 75px 90px, rgba(255,255,255,.10) 1.5px, transparent 2.5px),
+      radial-gradient(circle at 130px 50px, rgba(255,255,255,.12) 2px, transparent 3px);
+    background-size: 160px 140px;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    -webkit-tap-highlight-color: transparent;
+  }
+  button, input { font: inherit; }
+  button { cursor: pointer; }
+
+  header {
+    position: sticky; top: 0; z-index: 5;
+    background: var(--pine-2);
+    color: var(--snow);
+    padding: 12px 16px 16px;
+    box-shadow: 0 2px 10px rgba(0,0,0,.25);
+  }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 1200px; margin: 0 auto; }
+  h1 { margin: 0; font-size: 1.35rem; letter-spacing: .01em; }
+  h1 small { font-weight: 400; opacity: .8; font-size: .8rem; display: block; }
+  .lights { display: flex; justify-content: space-between; max-width: 1200px; margin: 8px auto 0; padding: 0 4px; height: 10px; }
+  .lights i { width: 9px; height: 9px; border-radius: 50%; display: block; animation: twinkle 2.4s infinite; }
+  .lights i:nth-child(4n+1) { background: var(--red); }
+  .lights i:nth-child(4n+2) { background: var(--gold); animation-delay: .6s; }
+  .lights i:nth-child(4n+3) { background: #4fc3f7; animation-delay: 1.2s; }
+  .lights i:nth-child(4n)   { background: #9be27a; animation-delay: 1.8s; }
+  @keyframes twinkle { 50% { opacity: .35; } }
+
+  .conn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 12px; border-radius: 999px;
+    background: rgba(0,0,0,.25); font-size: .85rem; white-space: nowrap;
+  }
+  .conn .dot { width: 11px; height: 11px; border-radius: 50%; background: #999; }
+  .conn.ok .dot { background: #5ee07a; box-shadow: 0 0 8px #5ee07a; }
+  .conn.wait .dot { background: var(--gold); animation: twinkle 1s infinite; }
+  .conn.bad .dot { background: #ff6b6b; }
+
+  main {
+    max-width: 1200px; margin: 0 auto; padding: 14px;
+    display: grid; gap: 14px; grid-template-columns: 1fr;
+  }
+  @media (min-width: 900px) {
+    main { grid-template-columns: 1fr 1fr; align-items: start; }
+    .col { display: grid; gap: 14px; }
+  }
+  .col { display: grid; gap: 14px; min-width: 0; }
+
+  .card {
+    background: var(--card); border-radius: var(--radius);
+    padding: 16px; box-shadow: 0 4px 14px rgba(0,0,0,.18);
+    border-top: 6px solid var(--red);
+    min-width: 0;
+  }
+  .card.green { border-top-color: var(--pine-3); }
+  .card.gold { border-top-color: var(--gold); }
+  .card h2 { margin: 0 0 12px; font-size: 1.05rem; display: flex; align-items: center; gap: 8px; }
+  .card h2 .sub { margin-left: auto; font-weight: 400; font-size: .8rem; color: var(--muted); }
+
+  /* alert banner */
+  #alert {
+    display: none; position: sticky; top: 0; z-index: 10;
+    margin: 0; padding: 18px 16px; text-align: center;
+    background: var(--red); color: #fff;
+    border-bottom: 4px solid var(--gold);
+    box-shadow: 0 6px 18px rgba(0,0,0,.4);
+  }
+  #alert.show { display: block; animation: pulse 1s infinite; }
+  #alert.calm { background: var(--pine-3); animation: none; }
+  #alert b { display: block; font-size: 1.6rem; letter-spacing: .03em; }
+  #alert .why { font-size: 1.05rem; }
+  #alert button {
+    margin-top: 10px; min-height: 44px; padding: 0 18px; border-radius: 999px;
+    border: 2px solid #fff; background: transparent; color: #fff; font-weight: 600;
+  }
+  #alert .row { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+  #alert .disarm { background: #fff; color: var(--red-dark); }
+  @keyframes pulse { 50% { background: var(--red-dark); } }
+
+  /* talk */
+  .mic-wrap { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  #mic {
+    width: min(62vw, 210px); aspect-ratio: 1; border-radius: 50%;
+    border: 6px solid var(--gold); background: var(--red); color: #fff;
+    font-size: 1.15rem; font-weight: 700; line-height: 1.2;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+    box-shadow: 0 8px 0 var(--red-dark), 0 12px 20px rgba(0,0,0,.25);
+    touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+    transition: transform .08s, box-shadow .08s;
+  }
+  #mic .icon { font-size: 3rem; line-height: 1; }
+  #mic.on { transform: translateY(6px); box-shadow: 0 2px 0 var(--red-dark), 0 0 0 10px rgba(242,190,50,.35); background: #e01e3c; }
+  #mic:disabled { background: #9aa59f; border-color: #c9d0cc; box-shadow: none; cursor: not-allowed; }
+  #heard { min-height: 1.5em; text-align: center; font-size: 1.1rem; color: var(--ink); font-style: italic; }
+  #micnote { text-align: center; font-size: .85rem; color: var(--muted); margin: 0; }
+
+  .send { display: flex; gap: 8px; margin-top: 14px; }
+  .send input {
+    flex: 1; min-width: 0; min-height: var(--tap); padding: 0 14px;
+    border: 2px solid var(--line); border-radius: 14px; background: #fff; font-size: 17px; /* >=16px: no iOS zoom */
+  }
+  .send input:focus { outline: none; border-color: var(--pine-3); }
+  .send button {
+    min-height: var(--tap); padding: 0 20px; border: 0; border-radius: 14px;
+    background: var(--pine-3); color: #fff; font-weight: 700;
+  }
+
+  /* quick commands */
+  .quick { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  @media (min-width: 520px) { .quick { grid-template-columns: repeat(3, 1fr); } }
+  .quick button {
+    min-height: var(--tap); padding: 8px 10px; border-radius: 14px;
+    border: 2px solid var(--line); background: #fff; color: var(--ink);
+    font-weight: 600; text-align: center; line-height: 1.2;
+  }
+  .quick button:active, .send button:active { transform: translateY(1px); filter: brightness(.95); }
+  .quick .wide { grid-column: 1 / -1; }
+  .quick .stop { background: var(--red); color: #fff; border-color: var(--red-dark); font-size: 1.15rem; }
+  .quick .warn { border-color: var(--gold); }
+  .quick .hint { display: block; font-weight: 400; font-size: .78rem; color: var(--muted); }
+
+  /* status */
+  .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  @media (min-width: 520px) { .stats { grid-template-columns: repeat(3, 1fr); } }
+  .stat { background: #fff; border: 2px solid var(--line); border-radius: 14px; padding: 10px 12px; min-width: 0; }
+  .stat .k { font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .stat .v { font-size: 1.35rem; font-weight: 700; overflow-wrap: anywhere; }
+  .stat .v.good { color: var(--pine-3); }
+  .stat .v.bad { color: var(--red); }
+  .offline-note { margin: 10px 0 0; font-size: .85rem; color: var(--muted); }
+
+  /* chat */
+  #chat { display: flex; flex-direction: column; gap: 8px; max-height: 52vh; overflow-y: auto; padding: 2px; -webkit-overflow-scrolling: touch; }
+  .msg { max-width: 85%; padding: 9px 13px; border-radius: 16px; overflow-wrap: anywhere; }
+  .msg .meta { display: block; font-size: .72rem; opacity: .75; margin-bottom: 2px; }
+  .msg.you { align-self: flex-end; background: var(--pine-3); color: #fff; border-bottom-right-radius: 4px; }
+  .msg.elf { align-self: flex-start; background: #fff; border: 2px solid var(--line); border-bottom-left-radius: 4px; }
+  .msg.elf.other { border-color: var(--gold); }
+  .msg.look { align-self: flex-start; background: #eef7ff; border: 2px solid #cfe5f7; }
+  .msg.sys { align-self: center; background: transparent; color: var(--muted); font-size: .85rem; text-align: center; padding: 2px 8px; }
+  .msg.sys.alarm { color: var(--red); font-weight: 700; }
+  .empty { color: var(--muted); text-align: center; margin: 8px 0; }
+
+  /* plans */
+  #plans { display: grid; gap: 10px; }
+  .plan { background: #fff; border: 2px solid var(--line); border-radius: 14px; padding: 12px; min-width: 0; }
+  .plan .cmd { font-weight: 700; overflow-wrap: anywhere; }
+  .plan .times { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .pill { font-size: .8rem; padding: 3px 9px; border-radius: 999px; background: #f1ece1; white-space: nowrap; }
+  .pill.read { background: #e3f1ff; }
+  .pill.write { background: #fdeaea; }
+  .pill.total { background: #e6f5ea; font-weight: 700; }
+  .plan ol { margin: 0; padding-left: 1.4em; }
+  .plan li { margin: 4px 0; }
+  .plan code, .plan pre {
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: #f6f3ec; border-radius: 6px;
+  }
+  .plan code { padding: 2px 5px; overflow-wrap: anywhere; }
+  .plan details { margin-top: 8px; font-size: .85rem; color: var(--muted); }
+  .plan pre { padding: 8px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
+  footer { text-align: center; color: rgba(255,250,242,.7); font-size: .8rem; padding: 6px 16px 22px; }
+  footer code { color: var(--snow); }
+
+  @media (prefers-reduced-motion: reduce) {
+    .lights i, .conn.wait .dot, #alert.show { animation: none; }
+  }
+</style>
+</head>
+<body>
+
+<div id="alert" role="alert" aria-live="assertive">
+  <b id="alertTitle">🚨 NAUGHTY ALERT 🚨</b>
+  <div class="why" id="alertWhy"></div>
+  <div class="row">
+    <button class="disarm" type="button" data-cmd="disarm">Disarm</button>
+    <button type="button" id="alertClose">Dismiss</button>
+  </div>
+</div>
+
+<header>
+  <div class="bar">
+    <h1>🎄 Elf Control Panel <small id="prefixLabel"></small></h1>
+    <span class="conn wait" id="conn"><span class="dot"></span><span id="connText">connecting…</span></span>
+  </div>
+  <div class="lights" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+</header>
+
+<main>
+  <div class="col">
+    <section class="card" aria-labelledby="talkH">
+      <h2 id="talkH">🎙️ Talk to the elf</h2>
+      <div class="mic-wrap">
+        <button id="mic" type="button" aria-label="Hold to talk">
+          <span class="icon">🎤</span><span id="micLabel">Hold to talk</span>
+        </button>
+        <div id="heard" aria-live="polite"></div>
+        <p id="micnote">Hold the button while you speak, let go to send. A quick tap works too: tap, speak, tap again.</p>
+      </div>
+      <form class="send" id="sendForm" autocomplete="off">
+        <input id="text" type="text" enterkeyhint="send" placeholder="Type a command…" aria-label="Command">
+        <button type="submit">Send</button>
+      </form>
+    </section>
+
+    <section class="card gold" aria-labelledby="quickH">
+      <h2 id="quickH">⭐ Quick commands</h2>
+      <div class="quick">
+        <button class="wide" type="button" data-cmd="write Hi on the LED matrix and then send me 'I am done' on topic fred.">Fred's command<span class="hint">Hi on the matrix, "I am done" to topic fred</span></button>
+        <button type="button" data-cmd="what's your yaw?">What's your yaw?</button>
+        <button type="button" data-cmd="turn to 150">Turn to 150</button>
+        <button type="button" data-cmd="/sweep">/sweep</button>
+        <button type="button" data-cmd="/look">/look</button>
+        <button type="button" data-cmd="follow me">Follow me</button>
+        <button type="button" data-cmd="/status">/status</button>
+        <button class="warn" type="button" data-cmd="guard on">Guard on</button>
+        <button class="warn" type="button" data-cmd="disarm">Disarm</button>
+        <button class="stop wide" type="button" data-cmd="stop">✋ Stop</button>
+      </div>
+    </section>
+
+    <section class="card green" aria-labelledby="statusH">
+      <h2 id="statusH">📟 Elf status <span class="sub" id="statusAge">no status yet</span></h2>
+      <div class="stats">
+        <div class="stat"><div class="k">State</div><div class="v" id="sState">–</div></div>
+        <div class="stat"><div class="k">Yaw</div><div class="v" id="sYaw">–</div></div>
+        <div class="stat"><div class="k">Servo</div><div class="v" id="sServo">–</div></div>
+        <div class="stat"><div class="k">Guard</div><div class="v" id="sGuard">–</div></div>
+        <div class="stat"><div class="k">Naughty count</div><div class="v" id="sNaughty">–</div></div>
+        <div class="stat"><div class="k">LLM warm</div><div class="v" id="sLlm">–</div></div>
+      </div>
+      <p class="offline-note" id="statusNote" hidden></p>
+    </section>
+  </div>
+
+  <div class="col">
+    <section class="card" aria-labelledby="chatH">
+      <h2 id="chatH">💬 Replies</h2>
+      <div id="chat" aria-live="polite"><p class="empty" id="chatEmpty">Send a command and the elf's replies show up here.</p></div>
+    </section>
+
+    <section class="card gold" aria-labelledby="planH">
+      <h2 id="planH">🧠 Plans <span class="sub">read = prompt, write = output tokens</span></h2>
+      <div id="plans"><p class="empty" id="plansEmpty">Each LLM plan shows up here with its timing.</p></div>
+    </section>
+  </div>
+</main>
+
+<footer>Broker <code id="brokerLabel"></code> · speech recognition is done by your browser, which may send audio to Apple or Google; the elf itself never does.</footer>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---------- settings ----------
+  const params = new URLSearchParams(location.search);
+  const PREFIX = (params.get("prefix") || "ME193/q/ceci").replace(/\/+$/, "");
+  const T = {
+    cmd: PREFIX + "/cmd", reply: PREFIX + "/reply", status: PREFIX + "/status",
+    plan: PREFIX + "/plan", alert: PREFIX + "/alert", look: PREFIX + "/look",
+    fred: "fred",                       // Fred's command replies on this topic
+  };
+  const SECURE = location.protocol === "https:";
+  const BROKER = SECURE ? "wss://test.mosquitto.org:8081/mqtt" : "ws://test.mosquitto.org:8080/mqtt";
+  const HEARTBEAT_S = 10;               // the elf's retained status heartbeat
+  const MAX_CHAT = 80, MAX_PLANS = 12;
+
+  const $ = (id) => document.getElementById(id);
+  $("prefixLabel").textContent = PREFIX;
+  $("brokerLabel").textContent = BROKER.replace(/\/mqtt$/, "");
+
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  }
+  const clock = (d) => (d || new Date()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+  // ---------- connection ----------
+  function setConn(kind, text) {
+    $("conn").className = "conn " + kind;
+    $("connText").textContent = text;
+  }
+
+  if (typeof mqtt === "undefined") {
+    setConn("bad", "mqtt.js didn't load");
+    sys("Couldn't load mqtt.js from the CDN. Check the internet connection and reload.");
+    return;
+  }
+
+  const clientId = "elfpanel-" + Math.random().toString(16).slice(2, 10);
+  const client = mqtt.connect(BROKER, {
+    clientId, clean: true, keepalive: 30, reconnectPeriod: 3000, connectTimeout: 10000,
+  });
+
+  client.on("connect", () => {
+    setConn("ok", "connected");
+    client.subscribe(Object.values(T).filter((t) => t !== T.cmd), { qos: 1 });
+  });
+  client.on("reconnect", () => setConn("wait", "reconnecting…"));
+  client.on("offline", () => setConn("bad", "offline"));
+  client.on("close", () => { if (!client.connected) setConn("bad", "disconnected"); });
+  client.on("error", (e) => setConn("bad", "error: " + (e && e.message ? e.message : e)));
+  // Phones drop the socket in the background; come back quickly when the page is shown.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && !client.connected) client.reconnect();
+  });
+
+  function send(text) {
+    text = (text || "").trim();
+    if (!text) return;
+    if (!client.connected) {
+      sys("Not connected to the broker, so “" + text + "” wasn't sent.");
+      return;
+    }
+    client.publish(T.cmd, text, { qos: 1 });
+    bubble("you", text, "you → elf");
+  }
+
+  // ---------- incoming ----------
+  client.on("message", (topic, buf) => {
+    const text = buf.toString();
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) { /* plain text */ }
+    if (topic === T.reply) bubble("elf", text, "elf");
+    else if (topic === T.fred) bubble("elf other", text, "elf → topic fred");
+    else if (topic === T.status) showStatus(text, data);
+    else if (topic === T.plan && data) showPlan(data);
+    else if (topic === T.alert && data) showAlert(data);
+    else if (topic === T.look && data) showLook(data);
+  });
+
+  // ---------- chat ----------
+  function addChat(node) {
+    const chat = $("chat");
+    const empty = $("chatEmpty");
+    if (empty) empty.remove();
+    const nearBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 80;
+    chat.appendChild(node);
+    while (chat.children.length > MAX_CHAT) chat.firstChild.remove();
+    if (nearBottom || node.classList.contains("you")) chat.scrollTop = chat.scrollHeight;
+  }
+  function bubble(kind, text, who) {
+    const m = el("div", "msg " + kind);
+    m.appendChild(el("span", "meta", who + " · " + clock()));
+    m.appendChild(document.createTextNode(text));
+    addChat(m);
+  }
+  function sys(text, alarm) { addChat(el("div", "msg sys" + (alarm ? " alarm" : ""), text)); }
+
+  // ---------- status ----------
+  let lastStatusTs = null, elfOffline = false;
+  function setStat(id, text, tone) {
+    const v = $(id);
+    v.textContent = text;
+    v.className = "v" + (tone ? " " + tone : "");
+  }
+  function showStatus(text, s) {
+    if (text === "offline" || !s) {
+      elfOffline = true;
+      setStat("sState", "offline", "bad");
+      $("statusNote").hidden = false;
+      $("statusNote").textContent = "The elf's app is not running (its last word on the status topic was “offline”).";
+      return;
+    }
+    elfOffline = false;
+    $("statusNote").hidden = true;
+    lastStatusTs = typeof s.ts === "number" ? s.ts : Date.now() / 1000;
+    setStat("sState", s.state || "?", s.state === "no_imu" ? "bad" : "");
+    setStat("sYaw", s.yaw_deg == null ? "–" : s.yaw_deg.toFixed(1) + "°");
+    setStat("sServo", s.servo_deg == null ? "–" : Math.round(s.servo_deg) + "°");
+    const g = s.guard || {};
+    setStat("sGuard", g.alarming ? "ALARM" : g.armed ? "armed" : "off", g.alarming ? "bad" : g.armed ? "good" : "");
+    setStat("sNaughty", s.naughty_count == null ? "–" : s.naughty_count, s.naughty_count ? "bad" : "");
+    const warm = s.llm ? s.llm.warm : null;
+    setStat("sLlm", warm == null ? "–" : warm ? "yes 🔥" : "not yet", warm ? "good" : "");
+    tickAge();
+  }
+  function tickAge() {
+    if (elfOffline) { $("statusAge").textContent = "elf offline"; return; }
+    if (lastStatusTs == null) return;
+    const age = Math.max(0, Math.round(Date.now() / 1000 - lastStatusTs));
+    $("statusAge").textContent = age < 2 ? "just now" : age + " s ago";
+    $("statusAge").style.color = age > 3 * HEARTBEAT_S ? "var(--red)" : "";
+  }
+  setInterval(tickAge, 1000);
+
+  // ---------- plans ----------
+  function ms(v) { return v == null ? "?" : v >= 1000 ? (v / 1000).toFixed(2) + " s" : Math.round(v) + " ms"; }
+  function stepText(st) {
+    const args = Object.entries(st).filter(([k]) => k !== "skill")
+      .map(([k, v]) => k + ": " + JSON.stringify(v)).join(", ");
+    return st.skill + "(" + args + ")";
+  }
+  function showPlan(p) {
+    const box = $("plans");
+    const empty = $("plansEmpty");
+    if (empty) empty.remove();
+    const card = el("div", "plan");
+    card.appendChild(el("div", "cmd", "“" + (p.command || "") + "”"));
+    const t = p.timing;
+    const times = el("div", "times");
+    if (t) {
+      times.appendChild(el("span", "pill read", "read " + ms(t.prompt_ms) +
+        (t.prompt_tokens != null ? " · " + t.prompt_tokens + " tok" + (t.cached_tokens ? " (" + t.cached_tokens + " cached)" : "") : "")));
+      times.appendChild(el("span", "pill write", "write " + ms(t.predict_ms) +
+        (t.predicted_tokens != null ? " · " + t.predicted_tokens + " tok" : "")));
+      if (t.overhead_ms != null) times.appendChild(el("span", "pill", "other " + ms(t.overhead_ms)));
+      times.appendChild(el("span", "pill total", "total " + ms(t.latency_ms)));
+    } else {
+      times.appendChild(el("span", "pill write", "LLM offline"));
+    }
+    times.appendChild(el("span", "pill", clock()));
+    card.appendChild(times);
+    const steps = (p.plan && Array.isArray(p.plan.steps)) ? p.plan.steps : [];
+    const ol = el("ol");
+    for (const st of steps) {
+      const li = el("li");
+      li.appendChild(el("code", null, stepText(st)));
+      ol.appendChild(li);
+    }
+    if (!steps.length) ol.appendChild(el("li", null, "(no steps)"));
+    card.appendChild(ol);
+    const det = el("details");
+    det.appendChild(el("summary", null, "JSON (model output and validated plan)"));
+    det.appendChild(el("pre", null, "raw: " + (p.raw || "") + "\n\nplan: " + JSON.stringify(p.plan, null, 2)));
+    card.appendChild(det);
+    box.prepend(card);
+    while (box.children.length > MAX_PLANS) box.lastChild.remove();
+  }
+
+  // ---------- guard alerts ----------
+  let calmTimer = null;
+  function showAlert(a) {
+    const banner = $("alert");
+    const when = a.time ? new Date(a.time) : new Date();
+    clearTimeout(calmTimer);
+    if (a.event === "triggered") {
+      $("alertTitle").textContent = "🚨 NAUGHTY ALERT 🚨";
+      $("alertWhy").textContent = (a.reason || "something moved") + " · naughty #" + (a.naughty_count ?? "?") + " · " + clock(when);
+      banner.className = "show";
+      sys("🚨 Guard triggered: " + (a.reason || "") + " (naughty count " + (a.naughty_count ?? "?") + ")", true);
+      if (navigator.vibrate) navigator.vibrate([300, 150, 300, 150, 300]);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } else {
+      const label = { armed: "🛡️ Guard armed", cleared: "✅ Alarm cleared", disarmed: "✅ Guard disarmed" }[a.event] || ("Guard: " + a.event);
+      sys(label + (a.reason ? " (" + a.reason + ")" : "") + " · " + clock(when));
+      if (banner.classList.contains("show") && (a.event === "cleared" || a.event === "disarmed")) {
+        $("alertTitle").textContent = label;
+        $("alertWhy").textContent = a.reason || "";
+        banner.className = "show calm";
+        calmTimer = setTimeout(() => { banner.className = ""; }, 4000);
+      }
+    }
+  }
+  $("alertClose").addEventListener("click", () => { $("alert").className = ""; });
+
+  // ---------- look ----------
+  function showLook(r) {
+    const m = el("div", "msg look");
+    m.appendChild(el("span", "meta", "👀 look · " + clock()));
+    let text = r.summary || (r.count != null ? r.count + " people" : "looked");
+    if (r.error) text = "look failed: " + r.error;
+    m.appendChild(document.createTextNode(text));
+    addChat(m);
+  }
+
+  // ---------- typing and buttons ----------
+  $("sendForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = $("text");
+    send(input.value);
+    input.value = "";
+  });
+  document.querySelectorAll("[data-cmd]").forEach((b) =>
+    b.addEventListener("click", () => send(b.dataset.cmd)));
+
+  // ---------- hold-to-talk ----------
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const mic = $("mic"), micLabel = $("micLabel"), heard = $("heard"), note = $("micnote");
+  if (!SR) {
+    mic.disabled = true;
+    micLabel.textContent = "No speech here";
+    note.textContent = "This browser has no speech recognition (or it is off here, e.g. in a home-screen app on some iPhones). Type your command below instead.";
+  } else {
+    let rec = null, listening = false, mode = null, downAt = 0, text = "", sendOnEnd = true, limit = null;
+    const TAP_MS = 350, MAX_LISTEN_MS = 15000;
+
+    function setMic(on, label) {
+      mic.classList.toggle("on", on);
+      micLabel.textContent = label;
+    }
+    function start() {
+      text = ""; sendOnEnd = true;
+      heard.textContent = "";
+      rec = new SR();
+      rec.lang = "en-US";
+      rec.interimResults = true;
+      rec.continuous = true;
+      rec.maxAlternatives = 1;
+      rec.onresult = (ev) => {
+        let s = "";
+        for (let i = 0; i < ev.results.length; i++) s += ev.results[i][0].transcript;
+        text = s.trim();
+        heard.textContent = text ? "“" + text + "”" : "";
+      };
+      rec.onerror = (ev) => {
+        if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+          note.textContent = "Microphone or speech recognition was blocked. Allow it in the browser's settings (it needs https or localhost), or type instead.";
+          sendOnEnd = false;
+        } else if (ev.error === "no-speech") {
+          heard.textContent = "I didn't hear anything.";
+        } else if (ev.error !== "aborted") {
+          heard.textContent = "Speech error: " + ev.error;
+        }
+      };
+      rec.onend = () => {
+        listening = false; mode = null; clearTimeout(limit);
+        setMic(false, "Hold to talk");
+        if (sendOnEnd && text) send(text);
+        else if (sendOnEnd && !heard.textContent) heard.textContent = "I didn't catch that.";
+      };
+      try {
+        rec.start();
+        listening = true;
+        setMic(true, "Listening…");
+        limit = setTimeout(stop, MAX_LISTEN_MS);
+      } catch (err) {
+        listening = false;
+        heard.textContent = "Couldn't start the mic: " + err.message;
+      }
+    }
+    function stop() {
+      if (rec && listening) { setMic(true, "Sending…"); rec.stop(); }
+    }
+
+    mic.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      if (listening && mode === "toggle") { stop(); mode = "stopping"; return; }
+      if (listening) return;
+      try { mic.setPointerCapture(e.pointerId); } catch (_) {}
+      downAt = performance.now();
+      mode = "hold";
+      start();
+    });
+    const release = () => {
+      if (!listening || mode !== "hold") return;
+      if (performance.now() - downAt < TAP_MS) {
+        mode = "toggle";                          // a quick tap: keep listening until the next tap
+        setMic(true, "Listening… tap to send");
+      } else {
+        stop();
+      }
+    };
+    mic.addEventListener("pointerup", release);
+    mic.addEventListener("pointercancel", release);
+    mic.addEventListener("contextmenu", (e) => e.preventDefault());
+    // keyboard: hold space/enter on the focused button
+    mic.addEventListener("keydown", (e) => {
+      if ((e.key === " " || e.key === "Enter") && !e.repeat && !listening) { e.preventDefault(); downAt = 0; mode = "hold"; start(); }
+    });
+    mic.addEventListener("keyup", (e) => {
+      if (e.key === " " || e.key === "Enter") { e.preventDefault(); stop(); }
+    });
+    if (!window.isSecureContext) {
+      note.textContent = "The mic needs https or localhost. Open this page from http://localhost:8000 or GitHub Pages, or type below.";
+    }
+  }
+})();
+</script>
+</body>
+</html>
