@@ -148,6 +148,8 @@
   #heard .interim { color: var(--muted); }
   #micerr { margin: 0; text-align: center; font-size: .9rem; font-weight: 600; color: var(--red-dark);
             background: #fdeaea; border-radius: 10px; padding: 6px 10px; }
+  #micdebug { margin: 0; width: 100%; max-height: 11em; overflow: auto; font: 11px/1.35 ui-monospace, Menlo, monospace;
+              color: var(--muted); background: #f4f1ea; border-radius: 8px; padding: 6px 8px; white-space: pre-wrap; }
   #ioshint { margin: 0; text-align: center; font-size: .82rem; color: var(--muted); }
   #ioshint.strong { color: var(--ink); background: #fff4d6; border: 2px solid var(--gold); border-radius: 10px; padding: 8px 10px; }
 
@@ -257,6 +259,7 @@
         <p id="micerr" role="status" hidden></p>
         <p id="ioshint" hidden>On iPhone: turn on Dictation (Settings › General › Keyboard › Enable Dictation),
           and open this page in Safari itself, not from the Home Screen icon (speech often doesn't work there).</p>
+        <pre id="micdebug" hidden></pre>
         <p id="micnote">Hold the button while you speak, let go to send. A quick tap works too: tap, speak, tap again.</p>
       </div>
       <form class="send" id="sendForm" autocomplete="off">
@@ -319,6 +322,16 @@
 
   // ---------- settings ----------
   const params = new URLSearchParams(location.search);
+  const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+              (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const STANDALONE = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+  // iPhone mode: tap to talk (see the mic section). ?mic=tap or ?mic=hold forces one mode.
+  const TAP_MODE = params.get("mic") === "tap" || (IOS && params.get("mic") !== "hold");
+  // iOS Safari's recognizer works once per page load, so tap mode reloads the page after
+  // each recognition (state kept in sessionStorage). ?reload=0 turns that off.
+  const RELOAD_AFTER_MIC = TAP_MODE && params.get("reload") !== "0";
+  // The mic event log: on in tap mode, or with ?debug=1.
+  const MIC_DEBUG = TAP_MODE || params.get("debug") === "1";
   const PREFIX = (params.get("prefix") || "ME193/q/ceci").replace(/\/+$/, "");
   const T = {
     cmd: PREFIX + "/cmd", reply: PREFIX + "/reply", status: PREFIX + "/status",
@@ -354,10 +367,18 @@
     return;
   }
 
-  const clientId = "elfpanel-" + Math.random().toString(16).slice(2, 10);
+  // In reload mode the client ID is kept for this tab and the session is persistent
+  // (clean: false): the broker holds the elf's replies (QoS 1) while the page reloads
+  // and delivers them when it reconnects.
+  let clientId = RELOAD_AFTER_MIC && sessionStorage.getItem("elfpanel-id");
+  if (!clientId) {
+    clientId = "elfpanel-" + Math.random().toString(16).slice(2, 10);
+    if (RELOAD_AFTER_MIC) sessionStorage.setItem("elfpanel-id", clientId);
+  }
   const client = mqtt.connect(BROKER, {
-    clientId, clean: true, keepalive: 30, reconnectPeriod: 3000, connectTimeout: 10000,
+    clientId, clean: !RELOAD_AFTER_MIC, keepalive: 30, reconnectPeriod: 3000, connectTimeout: 10000,
   });
+  let pendingPubs = 0;                  // commands not yet acknowledged by the broker
 
   client.on("connect", () => {
     setConn("ok", "connected");
@@ -379,7 +400,8 @@
       sys("Not connected to the broker, so “" + text + "” wasn't sent.");
       return;
     }
-    client.publish(T.cmd, text, { qos: 1 });
+    pendingPubs++;
+    client.publish(T.cmd, text, { qos: 1 }, () => { pendingPubs = Math.max(0, pendingPubs - 1); });
     bubble("you", text, "you → elf");
   }
 
@@ -541,6 +563,88 @@
   document.querySelectorAll("[data-cmd]").forEach((b) =>
     b.addEventListener("click", () => send(b.dataset.cmd)));
 
+  // ---------- keep the page across a reload (iOS tap mode) ----------
+  const STATE_KEY = "elfpanel-state", STAT_IDS = ["sState", "sYaw", "sServo", "sGuard", "sNaughty", "sLlm"];
+  function saveState() {
+    const stats = {};
+    for (const id of STAT_IDS) stats[id] = [$(id).textContent, $(id).className];
+    sessionStorage.setItem(STATE_KEY, JSON.stringify({
+      at: Date.now(), chat: $("chat").innerHTML, plans: $("plans").innerHTML, stats,
+      lastStatusTs, elfOffline, statusNote: [$("statusNote").hidden, $("statusNote").textContent],
+      alert: [$("alert").className, $("alertTitle").textContent, $("alertWhy").textContent],
+      heard: $("heard").innerHTML, micerr: [$("micerr").hidden, $("micerr").textContent],
+      typed: $("text").value, scrollY: window.scrollY,
+    }));
+  }
+  function restoreState() {
+    // Only our own DOM (built with textContent) is stored, in this tab's sessionStorage.
+    const raw = sessionStorage.getItem(STATE_KEY);
+    sessionStorage.removeItem(STATE_KEY);
+    let st = null;
+    try { st = JSON.parse(raw); } catch (_) { return false; }
+    if (!st || Date.now() - st.at > 5 * 60 * 1000) return false;
+    $("chat").innerHTML = st.chat;
+    $("plans").innerHTML = st.plans;
+    for (const id of STAT_IDS) if (st.stats[id]) { $(id).textContent = st.stats[id][0]; $(id).className = st.stats[id][1]; }
+    lastStatusTs = st.lastStatusTs; elfOffline = st.elfOffline;
+    $("statusNote").hidden = st.statusNote[0]; $("statusNote").textContent = st.statusNote[1];
+    $("alert").className = st.alert[0]; $("alertTitle").textContent = st.alert[1]; $("alertWhy").textContent = st.alert[2];
+    $("heard").innerHTML = st.heard;
+    $("micerr").hidden = st.micerr[0]; $("micerr").textContent = st.micerr[1];
+    $("text").value = st.typed || "";
+    tickAge();
+    $("chat").scrollTop = $("chat").scrollHeight;
+    window.scrollTo(0, st.scrollY || 0);
+    return true;
+  }
+
+  // Mic event log (tap mode): every recognition event of every tap, kept across reloads.
+  const DEBUG_KEY = "elfpanel-micdebug";
+  let dbgLines = [];
+  try { dbgLines = JSON.parse(sessionStorage.getItem(DEBUG_KEY) || "[]"); } catch (_) {}
+  let tapNo = Number(sessionStorage.getItem("elfpanel-taps") || 0), tapT0 = 0;
+  function dbg(msg) {
+    if (!MIC_DEBUG) return;
+    const t = tapT0 ? "+" + Math.round(performance.now() - tapT0) + "ms " : "";
+    dbgLines = dbgLines.concat(["tap " + tapNo + " " + t + msg]).slice(-14);
+    sessionStorage.setItem(DEBUG_KEY, JSON.stringify(dbgLines));
+    $("micdebug").textContent = dbgLines.join("\n");
+    $("micdebug").scrollTop = $("micdebug").scrollHeight;     // newest line in view
+  }
+  function newTap() {
+    tapNo++; tapT0 = performance.now();
+    sessionStorage.setItem("elfpanel-taps", String(tapNo));
+  }
+  if (MIC_DEBUG) {
+    $("micdebug").hidden = false;
+    const n = Number(sessionStorage.getItem("elfpanel-loads") || 0) + 1;
+    sessionStorage.setItem("elfpanel-loads", String(n));
+    dbg("page load " + n);
+  }
+
+  // After a recognition ends: wait ~1 s and for the command's ack, then save, close
+  // MQTT cleanly (the session stays on the broker) and reload.
+  const RELOAD_MS = 1000;
+  function reloadSoon(lockMic) {
+    lockMic("Getting ready…");
+    note.textContent = "getting ready…";
+    const t0 = Date.now();
+    let done = false;
+    const go = () => {
+      if (pendingPubs > 0 && Date.now() - t0 < 4000) { setTimeout(go, 100); return; }
+      const reload = () => {
+        if (done) return;
+        done = true;
+        dbg("reload");
+        saveState();
+        location.reload();
+      };
+      client.end(false, {}, reload);
+      setTimeout(reload, 1500);             // in case end() never calls back
+    };
+    setTimeout(go, RELOAD_MS);
+  }
+
   // ---------- hold-to-talk ----------
   // Listens from press to release (continuous + interim results). Browsers end a
   // session on their own (silence, ~5-60 s, "no-speech"); while the button is still
@@ -549,11 +653,6 @@
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const mic = $("mic"), micLabel = $("micLabel"), heard = $("heard"), note = $("micnote");
   const micErr = $("micerr"), iosHint = $("ioshint");
-  const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
-              (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  const STANDALONE = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
-  // iPhone mode: tap to talk (see below). ?mic=tap or ?mic=hold forces one mode, for testing.
-  const TAP_MODE = params.get("mic") === "tap" || (IOS && params.get("mic") !== "hold");
   const ERRORS = {
     "no-speech": "no speech was heard (speak closer, or try again)",
     "not-allowed": "microphone permission was denied",
@@ -627,6 +726,9 @@
       const s = { rec: new SR(), running: false, ended: false, stopping: false,
                   finalText: "", interimText: "", error: null };
       const rec = s.rec;
+      for (const ev of ["start", "audiostart", "soundstart", "speechstart", "speechend", "soundend", "audioend", "nomatch"]) {
+        if (rec.addEventListener) rec.addEventListener(ev, () => dbg(ev + (s === cur ? "" : " (old recognizer)")));
+      }
       rec.lang = "en-US";
       rec.continuous = false;
       rec.interimResults = true;
@@ -640,9 +742,11 @@
         }
         s.finalText = f.replace(/\s+/g, " ").trim();
         s.interimText = i.replace(/\s+/g, " ").trim();
+        dbg("result " + (s.finalText ? "final \"" + s.finalText + "\"" : "interim \"" + s.interimText + "\""));
         showWords(s);
       };
       rec.onerror = (ev) => {
+        dbg("error " + ev.error + (ev.message ? " (" + ev.message + ")" : "") + (s === cur ? "" : " (old recognizer)"));
         if (s !== cur) return;
         if (ev.error === "aborted" && s.stopping) return;   // our own stop(): not an error
         s.error = ev.error;
@@ -650,26 +754,32 @@
       };
       rec.onend = () => {
         s.running = false; s.ended = true;
+        dbg("end" + (s === cur ? "" : " (old recognizer)"));
         if (s !== cur) return;
         // Safari sometimes ends without marking the last words final: use them too.
         const text = (s.finalText + " " + s.interimText).replace(/\s+/g, " ").trim();
         s.finalText = text; s.interimText = "";
         showWords(s);
-        if (text) send(text);
+        if (text) { dbg("sent \"" + text + "\""); send(text); }
         else heard.textContent = "I didn't catch that" + (s.error ? " (error: " + s.error + ")." : ": no words came back.");
-        lock("Tap to talk");
         clearTimeout(unlockTimer);
+        if (RELOAD_AFTER_MIC) { reloadSoon(lock); return; }  // the next tap is a fresh first tap
+        lock("Tap to talk");
         unlockTimer = setTimeout(unlock, COOLDOWN_MS);      // then the next tap may start a new one
       };
       cur = s;
       try {
+        newTap();
+        dbg("start() called");
         rec.start();                                        // inside the click handler: a user gesture
         s.running = true;
         mic.classList.add("on");
         micLabel.textContent = "Listening… tap to send";
       } catch (err) {
         s.ended = true;
+        dbg("start() threw: " + err.message);
         showError("start failed: " + err.message);
+        if (RELOAD_AFTER_MIC) { reloadSoon(lock); return; }
         lock("Tap to talk");
         unlockTimer = setTimeout(unlock, COOLDOWN_MS);
       }
@@ -680,12 +790,15 @@
         const s = cur;
         s.stopping = true;
         lock("Sending…");                                   // stays disabled until onend + cooldown
+        dbg("stop() called");
         try { s.rec.stop(); } catch (_) {}
         // Safety net: if onend never comes, abort, discard and allow a new tap.
         unlockTimer = setTimeout(() => {
           if (s === cur && !s.ended) {
+            dbg("no end after " + END_WAIT_MS + " ms: aborted");
             discard(s); cur = null;
             heard.textContent = "The recognizer didn't finish; tap to try again.";
+            if (RELOAD_AFTER_MIC) { reloadSoon(lock); return; }
             unlock();
           }
         }, END_WAIT_MS);
@@ -815,6 +928,7 @@
       note.textContent = "The mic needs https or localhost. Open this page from http://localhost:8000 or GitHub Pages, or type below.";
     }
   }
+  if (RELOAD_AFTER_MIC) restoreState();
 })();
 </script>
 </body>

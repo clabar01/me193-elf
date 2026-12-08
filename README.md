@@ -475,6 +475,20 @@ listens on `reply`, `status`, `plan`, `alert`, `look` (and `fred`, the topic in 
       old recognizers are ignored.
     - A hint says to turn on Dictation and to use Safari itself rather than the Home
       Screen icon.
+    - **The page reloads after every recognition.** iOS Safari's recognizer only worked
+      once per page load, even with a new recognizer per tap. About 1 s after a
+      recognition ends (once the command has reached the broker), the panel:
+      1. saves the chat, status, plans and heard text to `sessionStorage`;
+      2. closes MQTT and reloads ("getting ready…");
+      3. restores everything and reconnects.
+      The next tap is then a fresh first tap. In this mode the MQTT session is
+      persistent (the same client ID for the tab, `clean: false`), so replies the elf
+      sends during the reload are held by the broker and arrive afterwards. `?reload=0`
+      turns the reload off.
+    - A small log under the mic (tap mode, or `?debug=1`) shows every recognition event
+      of every tap, with ms since the tap: `start() called`, start, audiostart,
+      speechstart, result (interim/final text), error (code), end, sent, reload. It is
+      kept across reloads.
     - `?mic=tap` or `?mic=hold` in the URL forces either mode on any device.
   - If the browser has no speech recognition, the button is disabled and you type instead.
 - **Quick commands:** Chris's test (the assignment's example command: "write Hi on the LED
