@@ -456,8 +456,15 @@ listens on `reply`, `status`, `plan`, `alert`, `look` (and `fred`, the topic in 
     up to 30 s.
   - A speech error shows the browser's own code (`no-speech`, `not-allowed`,
     `service-not-allowed`, `network`, `aborted`, ...) and what it means.
-  - On an iPhone a hint says to turn on Dictation and to use Safari itself rather than the
-    Home Screen icon.
+  - **On an iPhone (or iPad) the mic is tap to talk:** tap, speak, then tap again; it also
+    stops by itself when you pause.
+    - iOS Safari answered the hold mode with `aborted`, so this mode starts recognition
+      straight from a click handler, runs one non-continuous session (interim words still
+      show) and never restarts it.
+    - An `aborted` caused by its own stop is ignored. The final text is shown, then sent.
+    - A hint says to turn on Dictation and to use Safari itself rather than the Home
+      Screen icon.
+    - `?mic=tap` or `?mic=hold` in the URL forces either mode on any device.
   - If the browser has no speech recognition, the button is disabled and you type instead.
 - **Quick commands:** Chris's test (the assignment's example command: "write Hi on the LED
   matrix and then send me 'I am done' on topic fred."), "what's your yaw?", "turn to 150",

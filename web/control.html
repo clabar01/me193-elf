@@ -552,6 +552,8 @@
   const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
               (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const STANDALONE = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+  // iPhone mode: tap to talk (see below). ?mic=tap or ?mic=hold forces one mode, for testing.
+  const TAP_MODE = params.get("mic") === "tap" || (IOS && params.get("mic") !== "hold");
   const ERRORS = {
     "no-speech": "no speech was heard (speak closer, or hold a bit longer)",
     "not-allowed": "microphone permission was denied",
@@ -578,6 +580,78 @@
     note.textContent = "This browser has no speech recognition" +
       (STANDALONE ? " in the Home Screen app" : "") + ". Type your command below instead.";
     if (IOS) iosHint.classList.add("strong");
+  } else if (TAP_MODE) {
+    // iPhone-friendly mode. iOS Safari's recognizer answers "aborted" to the
+    // hold-to-talk mode (started from pointerdown, continuous, restarted), so here:
+    // one non-continuous session per tap, started directly in a click handler; tap
+    // again to stop (or it ends by itself when you pause); no automatic restarts; an
+    // "aborted" caused by our own stop() is ignored. Interim words show live; the
+    // final text is shown, then sent.
+    let rec = null, running = false, stopping = false, finalText = "", interimText = "", lastError = null;
+    micLabel.textContent = "Tap to talk";
+    mic.setAttribute("aria-label", "Tap to talk");
+    mic.style.touchAction = "manipulation";                 // plain taps, no double-tap zoom
+    note.textContent = "Tap, speak, then tap again to send. It also stops by itself when you pause.";
+
+    function showWords() {
+      heard.textContent = "";
+      if (finalText) heard.appendChild(el("span", "final", finalText));
+      if (interimText) heard.appendChild(el("span", "interim", (finalText ? " " : "") + interimText));
+    }
+    function startTap() {
+      finalText = interimText = ""; lastError = null; stopping = false;
+      heard.textContent = ""; micErr.hidden = true;
+      if (rec) { try { rec.abort(); } catch (_) {} }
+      rec = new SR();
+      rec.lang = "en-US";
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      rec.onresult = (ev) => {
+        let f = "", i = "";
+        for (let k = 0; k < ev.results.length; k++) {
+          const r = ev.results[k];
+          if (r.isFinal) f += r[0].transcript + " "; else i += r[0].transcript + " ";
+        }
+        finalText = f.replace(/\s+/g, " ").trim();
+        interimText = i.replace(/\s+/g, " ").trim();
+        showWords();
+      };
+      rec.onerror = (ev) => {
+        if (ev.error === "aborted" && stopping) return;     // our own stop(): not an error
+        lastError = ev.error;
+        showError(ev.error);
+      };
+      rec.onend = () => {
+        running = false;
+        mic.classList.remove("on");
+        micLabel.textContent = "Tap to talk";
+        // Safari sometimes ends without marking the last words final: use them too.
+        const text = (finalText + " " + interimText).replace(/\s+/g, " ").trim();
+        finalText = text; interimText = "";
+        showWords();
+        if (text) send(text);
+        else heard.textContent = "I didn't catch that" + (lastError ? " (error: " + lastError + ")." : ": no words came back.");
+      };
+      try {
+        rec.start();                                        // inside the click handler: a user gesture
+        running = true;
+        mic.classList.add("on");
+        micLabel.textContent = "Listening… tap to send";
+      } catch (err) {
+        showError("start failed: " + err.message);
+      }
+    }
+    mic.addEventListener("click", () => {
+      if (running) {
+        stopping = true;
+        micLabel.textContent = "Sending…";
+        rec.stop();                                         // onend sends what was heard
+      } else {
+        startTap();
+      }
+    });
+    mic.addEventListener("contextmenu", (e) => e.preventDefault());
   } else {
     const TAP_MS = 350, MAX_LISTEN_MS = 30000, MAX_RESTARTS = 20;
     let rec = null, running = false, wanted = false, mode = null, downAt = 0, startedAt = 0;
