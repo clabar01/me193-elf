@@ -462,6 +462,11 @@ listens on `reply`, `status`, `plan`, `alert`, `look` (and `fred`, the topic in 
       straight from a click handler, runs one non-continuous session (interim words still
       show) and never restarts it.
     - An `aborted` caused by its own stop is ignored. The final text is shown, then sent.
+    - Every tap makes a new recognizer; reusing one caught nothing the second time on
+      iOS. The button stays disabled until the previous recognizer has ended, plus
+      300 ms.
+    - A recognizer that never ends is aborted and discarded after 4 s, and events from
+      old recognizers are ignored.
     - A hint says to turn on Dictation and to use Safari itself rather than the Home
       Screen icon.
     - `?mic=tap` or `?mic=hold` in the URL forces either mode on any device.

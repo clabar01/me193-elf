@@ -555,7 +555,7 @@
   // iPhone mode: tap to talk (see below). ?mic=tap or ?mic=hold forces one mode, for testing.
   const TAP_MODE = params.get("mic") === "tap" || (IOS && params.get("mic") !== "hold");
   const ERRORS = {
-    "no-speech": "no speech was heard (speak closer, or hold a bit longer)",
+    "no-speech": "no speech was heard (speak closer, or try again)",
     "not-allowed": "microphone permission was denied",
     "service-not-allowed": "the speech service isn't allowed here",
     "network": "the browser's speech service couldn't be reached (it is online, at Apple or Google)",
@@ -587,66 +587,108 @@
     // again to stop (or it ends by itself when you pause); no automatic restarts; an
     // "aborted" caused by our own stop() is ignored. Interim words show live; the
     // final text is shown, then sent.
-    let rec = null, running = false, stopping = false, finalText = "", interimText = "", lastError = null;
+    // Every tap gets a NEW recognizer (one reused for a second session caught
+    // nothing on iOS). The button stays disabled from the stop until the old
+    // recognizer's onend has fired plus COOLDOWN_MS; a recognizer that somehow never
+    // ended is aborted and discarded before the next one starts, and events from
+    // any recognizer but the current one are ignored.
+    const COOLDOWN_MS = 300, END_WAIT_MS = 4000;
+    let cur = null;          // {rec, running, ended, stopping, finalText, interimText, error}
+    let unlockTimer = null;
     micLabel.textContent = "Tap to talk";
     mic.setAttribute("aria-label", "Tap to talk");
     mic.style.touchAction = "manipulation";                 // plain taps, no double-tap zoom
     note.textContent = "Tap, speak, then tap again to send. It also stops by itself when you pause.";
 
-    function showWords() {
+    function showWords(s) {
       heard.textContent = "";
-      if (finalText) heard.appendChild(el("span", "final", finalText));
-      if (interimText) heard.appendChild(el("span", "interim", (finalText ? " " : "") + interimText));
+      if (s.finalText) heard.appendChild(el("span", "final", s.finalText));
+      if (s.interimText) heard.appendChild(el("span", "interim", (s.finalText ? " " : "") + s.interimText));
+    }
+    function lock(label) {
+      mic.disabled = true;
+      mic.classList.remove("on");
+      micLabel.textContent = label;
+    }
+    function unlock() {
+      clearTimeout(unlockTimer);
+      mic.disabled = false;
+      mic.classList.remove("on");
+      micLabel.textContent = "Tap to talk";
+    }
+    function discard(s) {
+      // A leftover that never ended: abort it and forget it (its events are ignored).
+      if (s && !s.ended) { try { s.rec.abort(); } catch (_) {} }
+      s.rec.onresult = s.rec.onerror = s.rec.onend = null;
     }
     function startTap() {
-      finalText = interimText = ""; lastError = null; stopping = false;
+      if (cur) { discard(cur); cur = null; }
       heard.textContent = ""; micErr.hidden = true;
-      if (rec) { try { rec.abort(); } catch (_) {} }
-      rec = new SR();
+      const s = { rec: new SR(), running: false, ended: false, stopping: false,
+                  finalText: "", interimText: "", error: null };
+      const rec = s.rec;
       rec.lang = "en-US";
       rec.continuous = false;
       rec.interimResults = true;
       rec.maxAlternatives = 1;
       rec.onresult = (ev) => {
+        if (s !== cur) return;
         let f = "", i = "";
         for (let k = 0; k < ev.results.length; k++) {
           const r = ev.results[k];
           if (r.isFinal) f += r[0].transcript + " "; else i += r[0].transcript + " ";
         }
-        finalText = f.replace(/\s+/g, " ").trim();
-        interimText = i.replace(/\s+/g, " ").trim();
-        showWords();
+        s.finalText = f.replace(/\s+/g, " ").trim();
+        s.interimText = i.replace(/\s+/g, " ").trim();
+        showWords(s);
       };
       rec.onerror = (ev) => {
-        if (ev.error === "aborted" && stopping) return;     // our own stop(): not an error
-        lastError = ev.error;
+        if (s !== cur) return;
+        if (ev.error === "aborted" && s.stopping) return;   // our own stop(): not an error
+        s.error = ev.error;
         showError(ev.error);
       };
       rec.onend = () => {
-        running = false;
-        mic.classList.remove("on");
-        micLabel.textContent = "Tap to talk";
+        s.running = false; s.ended = true;
+        if (s !== cur) return;
         // Safari sometimes ends without marking the last words final: use them too.
-        const text = (finalText + " " + interimText).replace(/\s+/g, " ").trim();
-        finalText = text; interimText = "";
-        showWords();
+        const text = (s.finalText + " " + s.interimText).replace(/\s+/g, " ").trim();
+        s.finalText = text; s.interimText = "";
+        showWords(s);
         if (text) send(text);
-        else heard.textContent = "I didn't catch that" + (lastError ? " (error: " + lastError + ")." : ": no words came back.");
+        else heard.textContent = "I didn't catch that" + (s.error ? " (error: " + s.error + ")." : ": no words came back.");
+        lock("Tap to talk");
+        clearTimeout(unlockTimer);
+        unlockTimer = setTimeout(unlock, COOLDOWN_MS);      // then the next tap may start a new one
       };
+      cur = s;
       try {
         rec.start();                                        // inside the click handler: a user gesture
-        running = true;
+        s.running = true;
         mic.classList.add("on");
         micLabel.textContent = "Listening… tap to send";
       } catch (err) {
+        s.ended = true;
         showError("start failed: " + err.message);
+        lock("Tap to talk");
+        unlockTimer = setTimeout(unlock, COOLDOWN_MS);
       }
     }
     mic.addEventListener("click", () => {
-      if (running) {
-        stopping = true;
-        micLabel.textContent = "Sending…";
-        rec.stop();                                         // onend sends what was heard
+      if (mic.disabled) return;
+      if (cur && cur.running) {
+        const s = cur;
+        s.stopping = true;
+        lock("Sending…");                                   // stays disabled until onend + cooldown
+        try { s.rec.stop(); } catch (_) {}
+        // Safety net: if onend never comes, abort, discard and allow a new tap.
+        unlockTimer = setTimeout(() => {
+          if (s === cur && !s.ended) {
+            discard(s); cur = null;
+            heard.textContent = "The recognizer didn't finish; tap to try again.";
+            unlock();
+          }
+        }, END_WAIT_MS);
       } else {
         startTap();
       }
