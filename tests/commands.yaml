@@ -59,6 +59,14 @@
     - {skill: matrix_text, text: Hi}
     - {skill: reply, topic: fred, text: I am done, include: []}
 
+- id: assignment_exact
+  category: multi-step
+  # The assignment's own example command, word for word (it is the spec).
+  command: Type "Hi" on the LED matrix and then send back on MQTT on topic fred message "I am done"
+  expect:
+    - {skill: matrix_text, text: Hi}
+    - {skill: reply, topic: fred, text: I am done, include: []}
+
 - id: multi_two_scrolls
   category: multi-step
   command: scroll GO then scroll STOP

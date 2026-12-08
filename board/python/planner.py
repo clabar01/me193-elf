@@ -102,7 +102,7 @@ sweep(): look around, from 0 to 180 and back to 90.
 guard(mode): "on" to guard the desk (alarm if someone picks the elf up), "off" to stop guarding.
 look(): use the camera to see how many people are there and where.
 follow(mode): "on" to keep turning toward a person for a minute, "off" to stop following.
-reply(topic,text,include): send a message. Give topic only if the user names one, text only if the user gives it. include ["yaw"] adds the yaw.
+reply(topic,text,include): send a message back over MQTT. Give topic only if the user names one, text only if the user gives it. include ["yaw"] adds the yaw.
 refuse(reason): everything else, like weather, news, questions, driving, walking, buying, devices, math, nonsense.
 Do every part of the command, in order. The text is the user's words without the command verb. The elf says "I am done" by itself at the end."""
 
@@ -115,6 +115,10 @@ EXAMPLES = [
     ("write OK, then send done to topic bob",
      '[{"skill":"matrix_text","text":"OK"},{"skill":"reply","topic":"bob","text":"done"}]'),
     ("show A then show B", '[{"skill":"matrix_text","text":"A"},{"skill":"matrix_text","text":"B"}]'),
+    # Same structure as the assignment's example command (tests/commands.yaml
+    # assignment_exact), different words: "send back on MQTT" is a reply, not a refusal.
+    ('Show "OK" on the LED matrix and then send back on MQTT on topic bob message "all set"',
+     '[{"skill":"matrix_text","text":"OK"},{"skill":"reply","topic":"bob","text":"all set"}]'),
     ("show Yes, then send ok to topic amy",
      '[{"skill":"matrix_text","text":"Yes"},{"skill":"reply","topic":"amy","text":"ok"}]'),
     ("what is your yaw?", '[{"skill":"get_yaw"},{"skill":"reply","include":["yaw"]}]'),

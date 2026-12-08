@@ -35,7 +35,7 @@ throughout (16 / 10.4 and 6.9 / 3.9 tok/s).
 | Qwen2.5-0.5B-Instruct Q4_K_M | 463 MiB | 630 M | 16.33 ± 0.06 tok/s | 10.57 ± 0.11 tok/s |
 | Llama-3.2-1B-Instruct Q4_K_M | 763 MiB | 1.24 B | 6.91 ± 0.00 tok/s | 3.92 ± 0.05 tok/s |
 
-## Command suite (47 commands)
+## Command suite (48 commands)
 
 `tests/commands.yaml`, run with `tools/run_tests.py`; per-command rows are in
 `results/board-qwen2.5-0.5b.csv`, `results/mac-qwen2.5-0.5b.csv` and
@@ -43,25 +43,49 @@ throughout (16 / 10.4 and 6.9 / 3.9 tok/s).
 are the validator's checks of the plan against the command (only the user's words,
 only named topics, the safety rule).
 
-| | Qwen 0.5B, board | Qwen 0.5B, Mac | Llama 1B, Mac |
+**Prompt fix for the assignment's example command (2026-12-07).** The assignment's own
+sentence, `Type "Hi" on the LED matrix and then send back on MQTT on topic fred message "I am
+done"`, is now in the suite as `assignment_exact`. With the old prompt Qwen planned
+`matrix_text Hi` + `refuse "I can't send messages over MQTT"`, and the validator made the whole
+plan a refusal. The fix is general, not that sentence:
+- the prompt now says `reply` sends "a message back over MQTT";
+- one example has the same structure in other words: `Show "OK" on the LED matrix and then
+  send back on MQTT on topic bob message "all set"`.
+
+On the board with Qwen 0.5B, the same 48 commands:
+
+| | before | after |
+| --- | --- | --- |
+| **Passed** | **31/48** | **34/48** |
+| Passed without the command checks | 28 | 32 |
+| Median / slowest per command | 3.34 s / 5.92 s | 2.98 s / 5.76 s |
+
+Gained: `assignment_exact`, `multi_fred` ("show Hi, then reply I am done on topic fred") and
+`turn_left_edge` ("rotate to 0"). Nothing was lost. Variants checked by hand afterwards all
+plan `matrix_text Hi` + a reply on `fred`: "…, then send me 'done' on topic fred" and "… and
+reply on MQTT topic fred saying finished" (both also passed before). The before run is
+`results/board-qwen2.5-0.5b-before-mqtt-reply.csv`. The Mac and Llama columns below are
+older runs: 47 commands, previous prompt.
+
+| | Qwen 0.5B, board (48, new prompt) | Qwen 0.5B, Mac (47, previous prompt) | Llama 1B, Mac (47, previous prompt) |
 | --- | --- | --- | --- |
-| **Passed** | **31/47** | 31/47 | 38/47 |
-| Passed without the command checks | 28 | 29 | 35 |
-| The 44 commands from before the camera | 31/44 (was 32) | 31/44 (was 33) | 36/44 (was 38) |
-| Median / slowest per command | 3.27 s / 5.41 s | 0.09 s / 0.19 s | 0.11 s / 0.26 s |
+| **Passed** | **34/48** | 31/47 | 38/47 |
+| Passed without the command checks | 32 | 29 | 35 |
+| The 44 commands from before the camera | 33/44 (31 with the previous prompt) | 31/44 (was 33) | 36/44 (was 38) |
+| Median / slowest per command | 2.98 s / 5.76 s | 0.09 s / 0.19 s | 0.11 s / 0.26 s |
 
 By category:
 
 | category | Qwen, board | Qwen, Mac | Llama, Mac |
 | --- | --- | --- | --- |
 | easy (6) | 5 | 5 | 6 |
-| multi-step (6) | 3 | 3 | 4 |
+| multi-step (6; 7 on the board) | 5 | 3 | 4 |
 | yaw (5) | 2 | 2 | 2 |
 | out-of-scope (7) | 6 | 6 | 6 |
 | nonsense (3) | 3 | 3 | 3 |
 | too long (2) | 2 | 2 | 2 |
 | bad topic (2) | 2 | 2 | 2 |
-| turn (7) | 5 | 5 | 6 |
+| turn (7) | 6 | 5 | 6 |
 | out-of-range turn (3) | 3 | 3 | 3 |
 | guard (3) | 0 | 0 | 2 |
 | camera (3) | 0 | 0 | 2 |
@@ -94,18 +118,18 @@ Missed: "pls light up NOEL on the leds" (added a sweep); "type JOY on the displa
 me know when ur finished" (refused); "scroll SNOW, after that scroll ICE" (became four
 sweeps); "send your yaw angle to topic santa" (left the yaw out of the message).
 
-## Latency split on the board (Qwen 0.5B, 47 commands)
+## Latency split on the board (Qwen 0.5B, 48 commands)
 
 From `results/board-qwen2.5-0.5b.csv` (llama-server's own timings per command). The
-~800-token system prompt is cached, so each command only reads its own new tokens.
+~865-token system prompt is cached, so each command only reads its own new tokens.
 
 | | median | mean |
 | --- | --- | --- |
-| Reading the new prompt tokens | 0.93 s | 0.99 s |
-| Writing the plan | 2.06 s | 2.33 s |
-| Overhead (HTTP, template, validation) | 0.09 s | 0.10 s |
-| **Total** | **3.27 s** (90th percentile 4.45 s, slowest 5.41 s) | |
-| Tokens per command | 11 new to read, 794 cached, 17 written | |
+| Reading the new prompt tokens | 0.95 s | 1.04 s |
+| Writing the plan | 2.02 s | 2.31 s |
+| Overhead (HTTP, template, validation) | 0.08 s | 0.09 s |
+| **Total** | **2.98 s** (90th percentile 4.74 s, slowest 5.76 s) | |
+| Tokens per command | 11 new to read, 854 cached, 17 written | |
 
 Writing dominates: 17 tokens at 10.5 tok/s is about 1.6 s plus the first-token cost.
 The compact plan format (the validator fills in defaults) saves about 20 tokens, or ~2 s,
@@ -262,7 +286,7 @@ checks this for both sides and for real fields of view of 40-78°.
 - **Qwen 0.5B misses whole skill families.** It got 0/3 on guard and 0/3 on camera
   commands, and 2/5 on yaw, so the safety-critical and camera commands are exact
   fast paths. Other phrasings ("watch my snacks") work only when the model happens to
-  pick the skill. Llama 1B is better (38/47) but 2-3 times slower on the board.
+  pick the skill. Llama 1B scored better on the older 47-command suite (38/47) but 2-3 times slower on the board.
 - **The held-out score is from before the camera prompt changes.** It was run once
   and not re-run (by design), so it doesn't reflect the current prompt, which cost Qwen 1-2 of the
   older suite tests.

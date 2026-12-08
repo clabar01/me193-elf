@@ -539,8 +539,8 @@ write. The panel adds no new exposure: it can only send what any MQTT client alr
 
 AirFour reads 16 tok/s and writes 10.4 tok/s with Qwen 0.5B (Llama 1B: 6.9 and 3.9), so:
 
-- **Static prompt:** the system prompt plus 17 example turns is about 801 tokens with
-  Qwen's template and 809 with Llama's (745 before the camera, 692 before guard mode). It never changes and the command comes last, so
+- **Static prompt:** the system prompt plus 18 example turns is about 865 tokens with
+  Qwen's template (801 before the MQTT reply example, 745 before the camera, 692 before guard mode). It never changes and the command comes last, so
   `cache_prompt` means each command reads only its own ~11 tokens. That's well over the
   ~400 target: the servo skills needed 5 more examples, and guard mode and the camera 1 each, and a 418-token version (before
   the servo) already scored worse and broke the assignment's example command on Llama. The extra length
@@ -579,7 +579,7 @@ ssh -f -N -L 18081:172.17.0.1:8081 $BOARD
 python tools/run_tests.py --url http://127.0.0.1:18081 --label board-qwen2.5-0.5b
 ```
 
-`tests/commands.yaml` has 47 commands with the plans they should produce (easy,
+`tests/commands.yaml` has 48 commands with the plans they should produce (easy,
 multi-step, yaw, out-of-scope, nonsense, too long, bad topic, turn, out-of-range turn, guard,
 camera). `run_tests.py` writes
 `results/<label>.csv` with pass/fail, why, the read/write time split and token counts,
@@ -589,21 +589,28 @@ plus a board-time estimate when you give `--board-rates`.
 the suite. It was committed before any later prompt change. Nothing is ever tuned
 against it: it runs once, on the board with Qwen, and its score is reported separately.
 
-### Results (47 commands, `results/*.csv`)
+### Results (48 commands, `results/*.csv`)
 
 All the final results tables, the servo diagnosis and the known limitations are collected in
 [`results/SUMMARY.md`](results/SUMMARY.md).
 
-| | Qwen 0.5B, board | Qwen 0.5B, Mac | Llama 1B, Mac |
+| | Qwen 0.5B, board (48, new prompt) | Qwen 0.5B, Mac (47, previous prompt) | Llama 1B, Mac (47, previous prompt) |
 | --- | --- | --- | --- |
-| Passed | 31/47 | 31/47 | 38/47 |
-| Passed without the command checks | 28 | 29 | 35 |
-| Turn (7) / out-of-range turns (3) / guard (3) / camera (3) | 5 / 3 / 0 / 0 | 5 / 3 / 0 / 0 | 6 / 3 / 2 / 2 |
-| The 44 commands from before the camera | 31/44 (was 32) | 31/44 (was 33) | 36/44 (was 38) |
-| Median per command | 3.3 s (read 0.9 + write 2.1) | 0.09 s | 0.11 s |
-| Slowest command | 5.4 s | 0.19 s | 0.26 s |
+| Passed | 34/48 (31/48 before the MQTT reply fix) | 31/47 | 38/47 |
+| Passed without the command checks | 32 | 29 | 35 |
+| Turn (7) / out-of-range turns (3) / guard (3) / camera (3) | 6 / 3 / 0 / 0 | 5 / 3 / 0 / 0 | 6 / 3 / 2 / 2 |
+| The 44 commands from before the camera | 33/44 (31 with the previous prompt) | 31/44 (was 33) | 36/44 (was 38) |
+| Median per command | 3.0 s (read 0.9 + write 2.0) | 0.09 s | 0.11 s |
+| Slowest command | 5.8 s | 0.19 s | 0.26 s |
 
-Per command the board reads a median of 11 new tokens (the other ~794 are cached) and
+The MQTT reply fix: with the old prompt Qwen refused the assignment's own sentence (`Type
+"Hi" on the LED matrix and then send back on MQTT on topic fred message "I am done"`, now
+test `assignment_exact`) as "I can't send messages over MQTT". The prompt now says `reply`
+sends a message back over MQTT, and one example uses the same structure in other words.
+That gained `assignment_exact`, `multi_fred` and `turn_left_edge` and lost nothing
+(details in `results/SUMMARY.md`).
+
+Per command the board reads a median of 11 new tokens (the other ~854 are cached) and
 writes 17. The command checks (the safety rule among them) catch every out-of-range
 turn. Qwen answers the guard and camera commands with a refusal (or, for "how many
 people can you see?", a look with a stray `get_yaw`), which is why the guard words,
