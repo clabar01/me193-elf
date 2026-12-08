@@ -68,8 +68,10 @@ Fast paths (answered at once, never sent to the LLM):
     anything with "nice list", "naughty", "been nice" or "been good" -> the elf asks "What's your name?"
                            (reply and voice); the next command within NICE_WAIT_S is the
                            name (letters and spaces, at most 20; never the LLM). Then
-                           "SEARCHING..." scrolls during a small sweep (60, 120, 90) and
-                           the verdict is said and published: nice, unless the guard
+                           the elf says "Hmm, let me check!" at once (rendered while it
+                           waited), "SEARCHING..." scrolls during a quick wiggle (90, 75,
+                           105, 90) while the verdict is synthesized, and the verdict is
+                           said and published ~NICE_MIN_S after the name: nice, unless the guard
                            alarm went off in the last NICE_WINDOW_S ("naughty list").
                            No name in time: "Okay, maybe next time!". "stop" and the
                            disarm words still work while it waits (stop cancels it).
@@ -203,7 +205,7 @@ import planner
 import view as liveview
 import vision
 from speaker import Speaker
-from voice import ElfVoice
+from voice import ElfVoice, speakable
 
 logger = Logger("me193_elf")
 
@@ -243,7 +245,9 @@ DANCE_MOVES = 6             # jumps (3 times each way), then back to 90
 DANCE_GAP_S = 0.45          # pause after each jump, so the dance fills the melody
 NICE_WAIT_S = 30.0          # nice list: how long the elf waits for the name
 NICE_WINDOW_S = 600.0       # an alarm this recent puts you on the naughty list
-NICE_SWEEP = (60, 120, 90)  # the small "searching" sweep
+NICE_WIGGLE = (75, 105, 90) # the quick "searching" wiggle (from 90)
+NICE_MIN_S = 3.0            # the verdict starts no sooner than this after the name
+HMM_LINE = "Hmm, let me check!"
 SERVO_RAW_RE = re.compile(r"^/servo_raw (\d{1,3})$")
 RECORD_RE = re.compile(r"^/record ([A-Za-z0-9_-]{1,30}) (\d{1,2})$")
 RECORD_COLS = ["t", "ax", "ay", "az", "gx", "gy", "gxy_peak", "adev_peak", "moving"]
@@ -768,6 +772,19 @@ def sing(epoch):
                 f"melody {melody_s:.1f} s, line {line_s or 0:.1f} s)")
 
 
+NICE_WAVS = {"hmm": Path("/tmp/elf_hmm.wav"), "verdict": Path("/tmp/elf_verdict.wav")}
+
+
+def render_hmm():
+    """Render "Hmm, let me check!" once, while the elf waits for a name."""
+    if NICE_WAVS["hmm"].exists():
+        return
+    try:
+        elf_voice.render(speakable(HMM_LINE), NICE_WAVS["hmm"])
+    except Exception as e:
+        logger.info(f"nice list: hmm not pre-rendered: {e}")
+
+
 def ask_name():
     """Nice list, step 1: ask, and wait NICE_WAIT_S for the name (on_message)."""
     with lock:
@@ -776,6 +793,7 @@ def ask_name():
         token = nice_wait["token"]
     publish_reply("What's your name?")
     threading.Timer(NICE_WAIT_S, nice_timeout, args=(token,)).start()
+    threading.Thread(target=render_hmm, daemon=True, name="hmm").start()
 
 
 def nice_timeout(token):
@@ -788,37 +806,62 @@ def nice_timeout(token):
 
 
 def take_name(text):
-    """While waiting: this command is the name. Queues the check, or asks again."""
+    """While waiting: this command is the name. Says "Hmm, let me check!" right away
+    and queues the check, or asks again."""
+    t = time.monotonic()
     name = fun.parse_name(text)
     if name is None:
         publish_reply(f"Names are letters and spaces, up to {fun.NAME_MAX}. What's your name?")
         return
     with lock:
         nice_wait["until"] = 0.0
-    commands.put(("nice", name))
+    client.publish(REPLY_TOPIC, HMM_LINE, qos=1)
+    if NICE_WAVS["hmm"].exists():               # pre-rendered: plays at once
+        threading.Thread(target=speaker.play_file, args=(NICE_WAVS["hmm"],), daemon=True, name="hmm").start()
+    else:
+        elf_voice.say(HMM_LINE)
+    commands.put(("nice", name, t))
 
 
-def nice_check(name, epoch):
-    """Nice list, step 2: SEARCHING... and a small sweep, then the verdict."""
-    scroll_done.clear()
-    text = "SEARCHING..."
-    try:
-        Bridge.call("scroll_text", text)
-    except Exception as e:
-        logger.warning(f"nice list: scroll failed: {e}")
-    t = time.monotonic()
-    for angle in NICE_SWEEP:
-        if not turn(angle, epoch) or cancel_wait(0.3, epoch):
-            return
-    left = (13 + 6 * len(text)) * SCROLL_STEP_S + 1.0 - (time.monotonic() - t)
-    if left > 0:
-        scroll_done.wait(left)
-    if cancelled(epoch):
-        return
+def nice_check(name, epoch, t_name=None):
+    """Nice list, step 2: the verdict is synthesized in the background while
+    SEARCHING... scrolls and the elf wiggles; it plays as soon as both are done
+    (and at least NICE_MIN_S after the name)."""
+    t_name = t_name or time.monotonic()
     age = None if last_alarm[0] is None else time.monotonic() - last_alarm[0]
     verdict = fun.nice_verdict(name, age, NICE_WINDOW_S)
-    logger.info(f"nice list: {name}: last alarm {'never' if age is None else f'{age:.0f} s ago'} -> {verdict}")
-    publish_reply(verdict)
+    rendered = {"s": None}
+
+    def render():
+        try:
+            rendered["s"] = elf_voice.render(speakable(verdict), NICE_WAVS["verdict"])
+        except Exception as e:
+            logger.info(f"nice list: verdict not pre-rendered: {e}")
+    synth = threading.Thread(target=render, daemon=True, name="verdict")
+    synth.start()
+    try:
+        Bridge.call("scroll_text", "SEARCHING...")
+    except Exception as e:
+        logger.warning(f"nice list: scroll failed: {e}")
+    for angle in NICE_WIGGLE:
+        if not turn(angle, epoch):
+            return
+    t_wiggle = time.monotonic() - t_name
+    synth.join(timeout=10)
+    if cancel_wait(NICE_MIN_S - (time.monotonic() - t_name), epoch):
+        return
+    try:
+        Bridge.call("matrix_clear")             # SEARCHING... only briefly
+    except Exception as e:
+        logger.warning(f"nice list: matrix_clear failed: {e}")
+    client.publish(REPLY_TOPIC, verdict, qos=1)
+    t_verdict = time.monotonic() - t_name
+    logger.info(f"nice list: {name}: last alarm {'never' if age is None else f'{age:.0f} s ago'} -> {verdict} "
+                f"(name to verdict {t_verdict:.1f} s; wiggle done at {t_wiggle:.1f} s)")
+    if rendered["s"] and speaker.find()["connected"]:
+        speaker.play_file(NICE_WAVS["verdict"], timeout=rendered["s"] + 5, should_stop=lambda: cancelled(epoch))
+    else:
+        elf_voice.say(verdict)
 
 
 # ---------- camera: look and follow ----------
@@ -1193,7 +1236,7 @@ def worker():
             if isinstance(text, tuple):             # ("nice", name) from take_name
                 with lock:
                     elf["activity"] = "busy"
-                nice_check(text[1], cancel_epoch[0])
+                nice_check(text[1], cancel_epoch[0], text[2] if len(text) > 2 else None)
                 text = f"(nice list) {text[1]}"
             elif text in ("/servo_test", "/sweep"):
                 with lock:

@@ -433,10 +433,16 @@ neither the prompt nor the LLM test suite changed.
   2. The next command within 30 s is taken as the name, never sent to the LLM.
      A greeting and "My name is …", "I'm …" or "it's …" are dropped first. A name must be letters and
      spaces only, at most 20 characters; otherwise the elf asks again.
-  3. "SEARCHING..." scrolls during a small sweep (60°, 120°, 90°).
-  4. The elf says and publishes "Yes! <Name> is on this year's nice list!". If the guard
-     alarm went off in the last 10 minutes, it says "Uh oh... someone touched me! <Name>,
-     you're on the naughty list!" instead.
+  3. The elf says "Hmm, let me check!" at once. That line is synthesized while it waits
+     for the name, so it plays about 0.2 s after the name arrives.
+  4. "SEARCHING..." scrolls during a quick wiggle (90° → 75° → 105° → 90°, done after
+     0.8 s). Meanwhile the verdict's voice is synthesized in the background (~1.5 s).
+     The matrix clears and the verdict plays 3 s after the name: "Yes! <Name> is on this
+     year's nice list!", or, if the guard alarm went off in the last 10 minutes, "Uh oh...
+     someone touched me! <Name>, you're on the naughty list!".
+  - Measured on the board, name to verdict over MQTT: 3.3 s (median of 3 runs; it was ~9 s
+     with the full sweep and scroll). The 3 s floor is `NICE_MIN_S` in `main.py`; without
+     it the verdict would come at ~1.7 s.
   - With no name in 30 s, it says "Okay, maybe next time!".
   - While it waits, "stop" and "disarm" still act as usual; "stop" also ends the wait.
   - The 10-minute memory only covers alarms since the app last started.
