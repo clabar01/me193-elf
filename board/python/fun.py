@@ -12,9 +12,13 @@ import wave
 from array import array
 from pathlib import Path
 
-WAKE = "hey elfie"
-SING_PHRASES = {"sing", "sing me a song", "sing me a holiday song", "/sing"}
-NICE_PHRASES = {"have i been nice", "am i on the nice list"}
+# A leading greeting is dropped: "hey elfie", "hi", "hey elf", and what speech
+# recognition makes of "Elfie" ("elfy", "elphie", "LV", ...).
+GREETINGS = {"hey", "hi", "hello", "hiya", "ok", "okay", "yo", "dear", "oh"}
+ELF_NAMES = {"elfie", "elfy", "elfi", "elfee", "elphie", "elphy", "elphi", "elf", "elves",
+             "elvie", "elvy", "lv", "lfe", "elsie"}
+SING_RE = re.compile(r"(^|\s)/?sing(\s|$)")         # the word "sing" anywhere (not "singing")
+NICE_RE = re.compile(r"\bnice list\b|\bnaughty\b|\bbeen (nice|good)\b")
 SING_LINE = "Jingle bells, jingle bells, jingle all the way!"
 SING_MATRIX = "JINGLE BELLS"
 NAME_MAX = 20
@@ -35,30 +39,45 @@ BEAT_S = 0.25               # 240 bpm: the 32 beats take 8 s
 NOTE_HZ = {"C5": 523.25, "D5": 587.33, "E5": 659.25, "F5": 698.46, "G5": 783.99}
 
 
+def greeting_words(words):
+    """How many of the leading words (lower case, letters only) are a greeting:
+    "hey elfie" 2, "hi" 1, "elfy" 1, "hey there" 1, "ceci" 0."""
+    n = 0
+    if n < len(words) and words[n] in GREETINGS:
+        n += 1
+        if n < len(words) and words[n] == "there":
+            n += 1
+    if n < len(words) and words[n] in ELF_NAMES:
+        n += 1
+    return n
+
+
 def normalize(text):
-    """Lower case, punctuation to spaces, single spaces, no leading "hey elfie"."""
-    t = " ".join(re.sub(r"[^a-z0-9/ ]+", " ", str(text).lower()).split())
-    if t == WAKE or t.startswith(WAKE + " "):
-        t = t[len(WAKE):].strip()
-    return t
+    """Lower case, apostrophes dropped, other punctuation to spaces, single spaces,
+    no leading greeting ("Hey Elfie, I've been good!" -> "ive been good")."""
+    t = re.sub(r"['\u2019]", "", str(text).lower())
+    words = re.sub(r"[^a-z0-9/ ]+", " ", t).split()
+    return " ".join(words[greeting_words(words):])
 
 
 def is_sing(text):
-    return normalize(text) in SING_PHRASES
+    """Any message with the word "sing" in it (after the greeting)."""
+    return bool(SING_RE.search(normalize(text)))
 
 
 def is_nice_question(text):
-    return normalize(text) in NICE_PHRASES
+    """Any message with "nice list", "naughty", "been nice" or "been good" in it."""
+    return bool(NICE_RE.search(normalize(text)))
 
 
 def parse_name(text):
     """The name in a reply to "What's your name?", title-cased, or None if it isn't
-    letters and spaces only, at most NAME_MAX characters. A leading "hey elfie" and
+    letters and spaces only, at most NAME_MAX characters. A leading greeting and
     "my name is", "I'm", "it's", ... are dropped first, and . , ! ? anywhere."""
     words = re.sub(r"[.,!?]+", " ", str(text)).split()
     key = [re.sub(r"[^a-z]", "", w.lower()) for w in words]
-    if key[:2] == WAKE.split():
-        words, key = words[2:], key[2:]
+    n = greeting_words(key)
+    words, key = words[n:], key[n:]
     for p in sorted(NAME_PREFIXES, key=len, reverse=True):
         if tuple(key[:len(p)]) == p and len(key) > len(p):
             words = words[len(p):]

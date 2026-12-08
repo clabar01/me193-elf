@@ -11,24 +11,37 @@ from speaker import Speaker  # noqa: E402
 
 
 def test_sing_phrases():
-    for t in ("sing", "Sing!", "sing me a song", "Sing me a holiday song.", "hey elfie, sing", "/sing"):
+    for t in ("sing", "Sing!", "sing me a song", "Sing me a holiday song.", "hey elfie, sing", "/sing",
+              "hey elfie sing for me", "Hi LV, sing a song", "elphie can you sing", "sing a song",
+              "Elfy! Please sing us something", "hey elf, would you sing?"):
         assert fun.is_sing(t), t
-    for t in ("sing a song", "singing", "hey elfie", "sing to fred", "turn to 90"):
+    for t in ("singing", "hey elfie", "turn to 90", "show singer", "elfie"):
         assert not fun.is_sing(t), t
 
 
 def test_nice_phrases():
-    for t in ("have I been nice", "Have I been nice?", "am i on the nice list", "Hey Elfie, am I on the nice list?"):
+    for t in ("have I been nice", "Have I been nice?", "am i on the nice list", "Hey Elfie, am I on the nice list?",
+              "elfy have I been good this year", "hey elf, have I been naughty?", "Hi Elphie! Nice list check",
+              "LV am I naughty or nice", "have I been good"):
         assert fun.is_nice_question(t), t
-    for t in ("am i nice", "nice list", "have i been naughty", "show nice"):
+    for t in ("am i nice", "nice", "show nice", "good job", "hey elfie", "write Hi on the matrix"):
         assert not fun.is_nice_question(t), t
+
+
+def test_greeting():
+    assert fun.normalize("Hey Elfie, I've been good!") == "ive been good"
+    assert fun.normalize("hi there elfy: sing") == "sing"
+    assert fun.normalize("LV sing") == "sing"
+    assert fun.normalize("hey") == ""
+    assert fun.normalize("turn to 90") == "turn to 90"
 
 
 def test_parse_name():
     cases = {"Ceci": "Ceci", "chris": "Chris", "my name is ceci labarge": "Ceci Labarge",
              "I'm Chris.": "Chris", "hey elfie, it's Ana Maria!": "Ana Maria", "Call me Santa": "Santa",
              "R2D2": None, "Jean-Luc": None, "": None, "   ": None, "a" * 21: None, "a" * 20: "A" + "a" * 19,
-             "turn to 90": None, "go away": "Go Away", "/status": None}
+             "turn to 90": None, "go away": "Go Away", "/status": None,
+             "Hi, I'm Ceci": "Ceci", "elfy it's Chris": "Chris", "hey LV, my name is Ana": "Ana"}
     for text, want in cases.items():
         assert fun.parse_name(text) == want, (text, fun.parse_name(text))
 

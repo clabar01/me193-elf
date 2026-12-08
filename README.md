@@ -409,11 +409,18 @@ had been too slow; it wasn't needed (and isn't installed).
 
 ### Holiday extras: sing and the nice list
 
-Two exact fast paths in `board/python/fun.py` and `main.py`. They never reach the LLM,
-and neither the prompt nor the test suite changed. Case and punctuation are ignored, and
-both can start with "hey elfie".
+Two fast paths in `board/python/fun.py` and `main.py`. They never reach the LLM, and
+neither the prompt nor the LLM test suite changed.
 
-- **Sing** ("sing", "sing me a song", "sing me a holiday song"):
+- **Matching:** a leading greeting is dropped first: "hey elfie", "hi", "hey elf", and
+  what speech recognition makes of "Elfie" ("elfy", "elphie", "LV", ...). Case and
+  punctuation are ignored.
+  - Any message with the word "sing" gets the song.
+  - Any message with "nice list", "naughty", "been nice" or "been good" gets the
+    nice-list flow.
+  - These are checked before the LLM, so an LLM command containing those words (e.g.
+    "show sing") is caught by them.
+- **Sing** (e.g. "sing", "hey elfie sing for me"):
   - The JBL plays the chorus of Jingle Bells as bell tones generated in code. The song is
     public domain (Pierpont, 1857) and no audio file is shipped.
   - At the same time, "JINGLE BELLS" scrolls on the matrix and the servo dances: 70° and
@@ -421,10 +428,10 @@ both can start with "hey elfie".
   - Then the elf voice sings "Jingle bells, jingle bells, jingle all the way!", and the line
     is also published to `reply`.
   - About 12 s in all. "stop" cuts off the sound, the dance and the scroll at once.
-- **Nice list** ("have I been nice", "am I on the nice list"):
+- **Nice list** (e.g. "Hey Elfie, am I on the nice list?", "elfy have I been good this year"):
   1. The elf asks "What's your name?", out loud and on `reply`.
   2. The next command within 30 s is taken as the name, never sent to the LLM.
-     "My name is …", "I'm …" and "it's …" are dropped first. A name must be letters and
+     A greeting and "My name is …", "I'm …" or "it's …" are dropped first. A name must be letters and
      spaces only, at most 20 characters; otherwise the elf asks again.
   3. "SEARCHING..." scrolls during a small sweep (60°, 120°, 90°).
   4. The elf says and publishes "Yes! <Name> is on this year's nice list!". If the guard
@@ -441,8 +448,17 @@ test.mosquitto.org with mqtt.js (from a CDN), sends commands to `ME193/q/ceci/cm
 listens on `reply`, `status`, `plan`, `alert`, `look` (and `fred`, the topic in the assignment's example command).
 
 - **Talk:** hold the big mic button and speak, then let go to send (or tap once, speak, and
-  tap again). The recognized text is shown and then published. There's also a text box.
-  If the browser has no speech recognition, the button is disabled and you type instead.
+  tap again). There's also a text box.
+  - Words appear as they are recognized (still-changing words in gray) and are published
+    when you let go.
+  - Browsers end a recognition session on their own (after a pause, or with `no-speech`).
+    While the button is still held, the panel starts a new one and keeps the words so far,
+    up to 30 s.
+  - A speech error shows the browser's own code (`no-speech`, `not-allowed`,
+    `service-not-allowed`, `network`, `aborted`, ...) and what it means.
+  - On an iPhone a hint says to turn on Dictation and to use Safari itself rather than the
+    Home Screen icon.
+  - If the browser has no speech recognition, the button is disabled and you type instead.
 - **Quick commands:** Chris's test (the assignment's example command: "write Hi on the LED
   matrix and then send me 'I am done' on topic fred."), "what's your yaw?", "turn to 150",
   "turn to 90" (face forward), `/sweep`, `/look`, "follow me", `/status`, sing, "Nice list?",
@@ -512,7 +528,7 @@ python tests/test_planner.py                  # validator, offline
 python tests/test_guard.py                    # guard logic and speaker lookup, offline
 python tests/test_vision.py                   # camera geometry (left/center/right, angles), offline
 python tests/test_voice.py                    # voice: text tidying, CPU lock, pitch, stop, offline
-python tests/test_fun.py                      # sing / nice-list phrases, names, verdict, melody, stoppable playback
+python tests/test_fun.py                      # sing / nice-list matching and greetings, names, verdict, melody, stoppable playback
 llama-server -m models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 8081 -np 1 &
 python tools/run_tests.py --label qwen2.5-0.5b --board-rates 16,10.4
 python tools/run_tests.py --label llama3.2-1b  --board-rates 6.9,3.9   # after restarting with Llama

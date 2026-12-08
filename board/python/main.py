@@ -59,13 +59,13 @@ Fast paths (answered at once, never sent to the LLM):
     exactly "/sweep"     -> (queued, no LLM) the sweep skill, for recording a normal sweep
     exactly "/look"      -> (queued, no LLM) the look skill: publish to look, reply with
                            the people
-    "sing", "sing me a song", "sing me a holiday song" -> (queued like /look, no LLM)
+    anything with the word "sing" ("sing", "hey elfie sing for me") -> (queued like /look, no LLM)
                            the Jingle Bells chorus (fun.py, public domain) as bell
                            tones on the JBL while "JINGLE BELLS" scrolls and the servo
                            dances 70 <-> 110 (DANCE_MOVES jumps, then 90), then the
                            elf voice sings "Jingle bells, jingle bells, jingle all the
                            way!" (also published to reply). ~12 s; "stop" cuts it off.
-    "have I been nice", "am I on the nice list" -> the elf asks "What's your name?"
+    anything with "nice list", "naughty", "been nice" or "been good" -> the elf asks "What's your name?"
                            (reply and voice); the next command within NICE_WAIT_S is the
                            name (letters and spaces, at most 20; never the LLM). Then
                            "SEARCHING..." scrolls during a small sweep (60, 120, 90) and
@@ -73,8 +73,11 @@ Fast paths (answered at once, never sent to the LLM):
                            alarm went off in the last NICE_WINDOW_S ("naughty list").
                            No name in time: "Okay, maybe next time!". "stop" and the
                            disarm words still work while it waits (stop cancels it).
-                           These two may start with "hey elfie"; case and punctuation
-                           are ignored (fun.normalize).
+                           For both, a leading greeting ("hey elfie", "hi", "hey elf",
+                           and mishearings: "elfy", "elphie", "LV") is dropped first, and
+                           case and punctuation are ignored (fun.normalize). They are
+                           checked before the other fast paths and the LLM, so an LLM
+                           command with these words in it (e.g. "show sing") sings.
     "follow me"          -> follow mode on for FOLLOW_S (again: the 60 s restart)
     "stop following"     -> follow mode off ("stop" ends it too)
                            (follow me / stop following: exact like the guard words)

@@ -145,6 +145,11 @@
   #mic:disabled { background: #9aa59f; border-color: #c9d0cc; box-shadow: none; cursor: not-allowed; }
   #heard { min-height: 1.5em; text-align: center; font-size: 1.1rem; color: var(--ink); font-style: italic; }
   #micnote { text-align: center; font-size: .85rem; color: var(--muted); margin: 0; }
+  #heard .interim { color: var(--muted); }
+  #micerr { margin: 0; text-align: center; font-size: .9rem; font-weight: 600; color: var(--red-dark);
+            background: #fdeaea; border-radius: 10px; padding: 6px 10px; }
+  #ioshint { margin: 0; text-align: center; font-size: .82rem; color: var(--muted); }
+  #ioshint.strong { color: var(--ink); background: #fff4d6; border: 2px solid var(--gold); border-radius: 10px; padding: 8px 10px; }
 
   .send { display: flex; gap: 8px; margin-top: 14px; }
   .send input {
@@ -249,6 +254,9 @@
           <span class="icon">🎤</span><span id="micLabel">Hold to talk</span>
         </button>
         <div id="heard" aria-live="polite"></div>
+        <p id="micerr" role="status" hidden></p>
+        <p id="ioshint" hidden>On iPhone: turn on Dictation (Settings › General › Keyboard › Enable Dictation),
+          and open this page in Safari itself, not from the Home Screen icon (speech often doesn't work there).</p>
         <p id="micnote">Hold the button while you speak, let go to send. A quick tap works too: tap, speak, tap again.</p>
       </div>
       <form class="send" id="sendForm" autocomplete="off">
@@ -534,75 +542,142 @@
     b.addEventListener("click", () => send(b.dataset.cmd)));
 
   // ---------- hold-to-talk ----------
+  // Listens from press to release (continuous + interim results). Browsers end a
+  // session on their own (silence, ~5-60 s, "no-speech"); while the button is still
+  // held it is restarted and the words so far are kept. Errors show the browser's
+  // own code (event.error).
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const mic = $("mic"), micLabel = $("micLabel"), heard = $("heard"), note = $("micnote");
+  const micErr = $("micerr"), iosHint = $("ioshint");
+  const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+              (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const STANDALONE = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+  const ERRORS = {
+    "no-speech": "no speech was heard (speak closer, or hold a bit longer)",
+    "not-allowed": "microphone permission was denied",
+    "service-not-allowed": "the speech service isn't allowed here",
+    "network": "the browser's speech service couldn't be reached (it is online, at Apple or Google)",
+    "aborted": "listening was cut off",
+    "audio-capture": "no microphone was found",
+    "language-not-supported": "English (US) isn't supported here",
+  };
+  const FATAL = new Set(["not-allowed", "service-not-allowed", "network", "audio-capture", "language-not-supported"]);
+  function showError(code) {
+    micErr.hidden = false;
+    micErr.textContent = "Speech error: " + code + (ERRORS[code] ? ": " + ERRORS[code] : "");
+    if (IOS) iosHint.classList.add("strong");
+  }
+  if (IOS) {
+    iosHint.hidden = false;
+    if (STANDALONE) iosHint.classList.add("strong");
+  }
+
   if (!SR) {
     mic.disabled = true;
     micLabel.textContent = "No speech here";
-    note.textContent = "This browser has no speech recognition (or it is off here, e.g. in a home-screen app on some iPhones). Type your command below instead.";
+    note.textContent = "This browser has no speech recognition" +
+      (STANDALONE ? " in the Home Screen app" : "") + ". Type your command below instead.";
+    if (IOS) iosHint.classList.add("strong");
   } else {
-    let rec = null, listening = false, mode = null, downAt = 0, text = "", sendOnEnd = true, limit = null;
-    const TAP_MS = 350, MAX_LISTEN_MS = 15000;
+    const TAP_MS = 350, MAX_LISTEN_MS = 30000, MAX_RESTARTS = 20;
+    let rec = null, running = false, wanted = false, mode = null, downAt = 0, startedAt = 0;
+    let kept = "", sessFinal = "", sessInterim = "", lastError = null, restarts = 0, limit = null;
 
     function setMic(on, label) {
       mic.classList.toggle("on", on);
       micLabel.textContent = label;
     }
-    function start() {
-      text = ""; sendOnEnd = true;
+    function render() {
       heard.textContent = "";
+      const fin = (kept + " " + sessFinal).replace(/\s+/g, " ").trim();
+      if (fin) heard.appendChild(el("span", "final", fin));
+      if (sessInterim.trim()) heard.appendChild(el("span", "interim", (fin ? " " : "") + sessInterim.trim()));
+    }
+    function begin() {
+      sessFinal = ""; sessInterim = "";
       rec = new SR();
       rec.lang = "en-US";
-      rec.interimResults = true;
       rec.continuous = true;
+      rec.interimResults = true;
       rec.maxAlternatives = 1;
       rec.onresult = (ev) => {
-        let s = "";
-        for (let i = 0; i < ev.results.length; i++) s += ev.results[i][0].transcript;
-        text = s.trim();
-        heard.textContent = text ? "“" + text + "”" : "";
+        let f = "", i = "";
+        for (let k = 0; k < ev.results.length; k++) {
+          const r = ev.results[k];
+          if (r.isFinal) f += r[0].transcript + " "; else i += r[0].transcript + " ";
+        }
+        sessFinal = f.trim(); sessInterim = i.trim();
+        render();
       };
       rec.onerror = (ev) => {
-        if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-          note.textContent = "Microphone or speech recognition was blocked. Allow it in the browser's settings (it needs https or localhost), or type instead.";
-          sendOnEnd = false;
-        } else if (ev.error === "no-speech") {
-          heard.textContent = "I didn't hear anything.";
-        } else if (ev.error !== "aborted") {
-          heard.textContent = "Speech error: " + ev.error;
-        }
+        lastError = ev.error;
+        showError(ev.error);
+        if (FATAL.has(ev.error)) wanted = false;
       };
       rec.onend = () => {
-        listening = false; mode = null; clearTimeout(limit);
-        setMic(false, "Hold to talk");
-        if (sendOnEnd && text) send(text);
-        else if (sendOnEnd && !heard.textContent) heard.textContent = "I didn't catch that.";
+        running = false;
+        // Safari often never marks a result final: keep the interim words too.
+        kept = (kept + " " + sessFinal + " " + sessInterim).replace(/\s+/g, " ").trim();
+        sessFinal = sessInterim = "";
+        const timeLeft = performance.now() - startedAt < MAX_LISTEN_MS;
+        if (wanted && timeLeft && restarts < MAX_RESTARTS) {
+          restarts++;
+          try { begin(); return; } catch (err) { showError("restart failed: " + err.message); }
+        }
+        finish();
       };
+      rec.start();
+      running = true;
+    }
+    function start() {
+      kept = ""; lastError = null; restarts = 0; wanted = true;
+      heard.textContent = ""; micErr.hidden = true;
+      startedAt = performance.now();
       try {
-        rec.start();
-        listening = true;
-        setMic(true, "Listening…");
-        limit = setTimeout(stop, MAX_LISTEN_MS);
+        begin();
       } catch (err) {
-        listening = false;
-        heard.textContent = "Couldn't start the mic: " + err.message;
+        wanted = false;
+        showError("start failed: " + err.message);
+        setMic(false, "Hold to talk");
+        return;
       }
+      setMic(true, mode === "toggle" ? "Listening… tap to send" : "Listening… let go to send");
+      clearTimeout(limit);
+      limit = setTimeout(stop, MAX_LISTEN_MS);
     }
     function stop() {
-      if (rec && listening) { setMic(true, "Sending…"); rec.stop(); }
+      if (!wanted && !running) return;
+      wanted = false;
+      clearTimeout(limit);
+      if (running) { setMic(true, "Sending…"); rec.stop(); }   // onend -> finish
+      else finish();
     }
+    function finish() {
+      wanted = false; mode = null; clearTimeout(limit);
+      setMic(false, "Hold to talk");
+      const text = kept.trim();
+      render();
+      if (text) {
+        send(text);
+      } else {
+        heard.textContent = "I didn't catch that" + (lastError
+          ? " (error: " + lastError + ")."
+          : ": the browser returned no words and no error.");
+      }
+    }
+    const busy = () => wanted || running;
 
     mic.addEventListener("pointerdown", (e) => {
       e.preventDefault();
-      if (listening && mode === "toggle") { stop(); mode = "stopping"; return; }
-      if (listening) return;
+      if (busy() && mode === "toggle") { stop(); return; }
+      if (busy()) return;
       try { mic.setPointerCapture(e.pointerId); } catch (_) {}
       downAt = performance.now();
       mode = "hold";
       start();
     });
     const release = () => {
-      if (!listening || mode !== "hold") return;
+      if (!busy() || mode !== "hold") return;
       if (performance.now() - downAt < TAP_MS) {
         mode = "toggle";                          // a quick tap: keep listening until the next tap
         setMic(true, "Listening… tap to send");
@@ -615,7 +690,7 @@
     mic.addEventListener("contextmenu", (e) => e.preventDefault());
     // keyboard: hold space/enter on the focused button
     mic.addEventListener("keydown", (e) => {
-      if ((e.key === " " || e.key === "Enter") && !e.repeat && !listening) { e.preventDefault(); downAt = 0; mode = "hold"; start(); }
+      if ((e.key === " " || e.key === "Enter") && !e.repeat && !busy()) { e.preventDefault(); downAt = 0; mode = "hold"; start(); }
     });
     mic.addEventListener("keyup", (e) => {
       if (e.key === " " || e.key === "Enter") { e.preventDefault(); stop(); }
