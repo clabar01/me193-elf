@@ -180,6 +180,29 @@
   .quick .festive .hint { color: rgba(255,255,255,.8); }
   .quick .hint { display: block; font-weight: 400; font-size: .78rem; color: var(--muted); }
 
+  /* things you can ask me (tap fills the box, never sends) */
+  .ask summary { list-style: none; cursor: pointer; }
+  .ask summary::-webkit-details-marker { display: none; }
+  .ask summary h2 { margin: 0; flex-wrap: wrap; }
+  .ask summary h2 .sub { order: 3; flex-basis: 100%; margin-left: 0; }
+  .ask summary h2::after { content: "▾"; margin-left: 6px; color: var(--muted); transition: transform .15s; }
+  .ask:not([open]) summary h2::after { transform: rotate(-90deg); }
+  .ask[open] summary { margin-bottom: 10px; }
+  .asknote { margin: 0 0 6px; font-size: .85rem; color: var(--muted); }
+  .ask h3 { margin: 14px 0 6px; font-size: .95rem; }
+  .ask h3 .sub { font-weight: 400; font-size: .8rem; color: var(--muted); }
+  .ask ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+  .ask li { max-width: 100%; }
+  .ask li button {
+    min-height: 44px; max-width: 100%; padding: 8px 12px; border-radius: 22px;
+    border: 2px dashed var(--line); background: #fff; color: var(--ink);
+    text-align: left; line-height: 1.25; overflow-wrap: anywhere; cursor: pointer;
+  }
+  .ask li button:hover { border-color: var(--pine-3); }
+  .ask li button:active { transform: translateY(1px); filter: brightness(.95); }
+  .ask li button .hint { display: block; font-size: .76rem; color: var(--muted); }
+  .ask li button.filled { border-style: solid; border-color: var(--gold); background: #fff6d8; }
+
   /* status */
   .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
   @media (min-width: 520px) { .stats { grid-template-columns: repeat(3, 1fr); } }
@@ -285,6 +308,62 @@
         <button class="warn" type="button" data-cmd="disarm">Disarm</button>
         <button class="stop wide" type="button" data-cmd="stop">✋ Stop</button>
       </div>
+    </section>
+
+    <section class="card green" aria-labelledby="askH">
+      <details id="askCard" class="ask" open>
+        <summary><h2 id="askH">🎄 Things you can ask me <span class="sub">tap one to put it in the box</span></h2></summary>
+        <p class="asknote">Exact commands (starting with /, plus guard on, disarm, follow me, stop) skip the AI and always work; everything else goes through my on-board language model, so keep phrasing simple.</p>
+        <div class="askgroups">
+          <h3>💡 Talk to my matrix</h3>
+          <ul>
+            <li><button type="button" data-fill="write Hi on the LED matrix">write Hi on the LED matrix</button></li>
+            <li><button type="button" data-fill="show MERRY XMAS">show MERRY XMAS</button></li>
+            <li><button type="button" data-fill="Type &quot;Hi&quot; on the LED matrix and then send back on MQTT on topic fred message &quot;I am done&quot;">Type "Hi" on the LED matrix and then send back on MQTT on topic fred message "I am done"<span class="hint">the assignment's exact example</span></button></li>
+          </ul>
+          <h3>🧭 Ask about me</h3>
+          <ul>
+            <li><button type="button" data-fill="what&#x27;s your yaw?">what's your yaw?</button></li>
+            <li><button type="button" data-fill="send your yaw to topic santa">send your yaw to topic santa</button></li>
+            <li><button type="button" data-fill="/status">/status</button></li>
+          </ul>
+          <h3>↔️ Turn me <span class="sub">(90 = forward, 0 = my right, 180 = my left)</span></h3>
+          <ul>
+            <li><button type="button" data-fill="turn to 150">turn to 150</button></li>
+            <li><button type="button" data-fill="turn to 30">turn to 30</button></li>
+            <li><button type="button" data-fill="turn to 90">turn to 90</button></li>
+            <li><button type="button" data-fill="/sweep">/sweep</button></li>
+            <li><button type="button" data-fill="/zero">/zero<span class="hint">after you move me: my yaw = my servo angle</span></button></li>
+          </ul>
+          <h3>👀 My eyes</h3>
+          <ul>
+            <li><button type="button" data-fill="/look">/look</button></li>
+            <li><button type="button" data-fill="how many people can you see?">how many people can you see?</button></li>
+            <li><button type="button" data-fill="follow me">follow me</button></li>
+            <li><button type="button" data-fill="stop following">stop following</button></li>
+          </ul>
+          <h3>🚨 Guard mode</h3>
+          <ul>
+            <li><button type="button" data-fill="guard on">guard on<span class="hint">then try picking me up!</span></button></li>
+            <li><button type="button" data-fill="disarm">disarm</button></li>
+          </ul>
+          <h3>🎁 Holiday fun</h3>
+          <ul>
+            <li><button type="button" data-fill="Hey Elfie, am I on the nice list?">Hey Elfie, am I on the nice list?</button></li>
+            <li><button type="button" data-fill="Hey Elfie, sing for me">Hey Elfie, sing for me</button></li>
+          </ul>
+          <h3>🙅 Things I'll politely refuse</h3>
+          <ul>
+            <li><button type="button" data-fill="can you order me a pizza">can you order me a pizza</button></li>
+            <li><button type="button" data-fill="turn to 300">turn to 300</button></li>
+            <li><button type="button" data-fill="what&#x27;s the weather?">what's the weather?</button></li>
+          </ul>
+          <h3>✋ Stop everything</h3>
+          <ul>
+            <li><button type="button" data-fill="stop">stop</button></li>
+          </ul>
+        </div>
+      </details>
     </section>
 
     <section class="card green" aria-labelledby="statusH">
@@ -568,6 +647,24 @@
   });
   document.querySelectorAll("[data-cmd]").forEach((b) =>
     b.addEventListener("click", () => send(b.dataset.cmd)));
+
+  // "Things you can ask me": a tap puts the command in the box to tweak (never sends).
+  // The card is open on a first visit; after that it stays the way it was left.
+  const ASK_KEY = "elfpanel-ask-open", askCard = $("askCard");
+  try { if (localStorage.getItem(ASK_KEY) === "0") askCard.open = false; } catch (_) {}
+  askCard.addEventListener("toggle", () => {
+    try { localStorage.setItem(ASK_KEY, askCard.open ? "1" : "0"); } catch (_) {}
+  });
+  document.querySelectorAll("[data-fill]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const input = $("text");
+      input.value = b.dataset.fill;
+      document.querySelectorAll(".ask .filled").forEach((x) => x.classList.remove("filled"));
+      b.classList.add("filled");
+      input.scrollIntoView({ behavior: "smooth", block: "center" });
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(input.value.length, input.value.length);
+    }));
 
   // ---------- keep the page across a reload (iOS tap mode) ----------
   const STATE_KEY = "elfpanel-state", STAT_IDS = ["sState", "sYaw", "sServo", "sGuard", "sNaughty", "sLlm"];

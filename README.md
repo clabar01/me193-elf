@@ -531,6 +531,11 @@ listens on `reply`, `status`, `plan`, `alert`, `look` (and `fred`, the topic in 
   matrix and then send me 'I am done' on topic fred."), "what's your yaw?", "turn to 150",
   "turn to 90" (face forward), `/sweep`, `/look`, "follow me", `/status`, sing, "Nice list?",
   "guard on", disarm, and stop.
+- **"🎄 Things you can ask me":** a collapsible card (open on a first visit, then it
+  stays the way it was left, in localStorage) with example commands in groups: matrix,
+  about me, turning, eyes, guard mode, holiday fun, things the elf refuses, stop. A tap
+  puts the command in the text box to tweak; it never sends. A one-line note says the
+  exact commands skip the LLM and always work.
 - **Shows:** replies as chat bubbles; a status panel (state, yaw, servo angle, guard,
   naughty_count, whether the LLM is warm, and how old the status is); each plan's steps,
   JSON and read/write timing; a big red banner (with a Disarm button) when guard triggers.
