@@ -18,7 +18,7 @@
     ws://test.mosquitto.org:8080 when opened over http (localhost),
     wss://test.mosquitto.org:8081 when opened over https (GitHub Pages).
   Topics: ME193/q/ceci/{cmd,reply,status,plan,alert,look} (override the prefix
-  with ?prefix=...), plus "fred" for Fred's command.
+  with ?prefix=...), plus "fred", the topic in the assignment's example command.
   The mic uses the browser's Web Speech API; in Safari and Chrome that may send
   the audio to Apple or Google. The elf itself never sends audio anywhere.
 -->
@@ -169,6 +169,8 @@
   .quick .wide { grid-column: 1 / -1; }
   .quick .stop { background: var(--red); color: #fff; border-color: var(--red-dark); font-size: 1.15rem; }
   .quick .warn { border-color: var(--gold); }
+  .quick .festive { background: var(--pine-3); color: #fff; border-color: var(--pine-2); }
+  .quick .festive .hint { color: rgba(255,255,255,.8); }
   .quick .hint { display: block; font-weight: 400; font-size: .78rem; color: var(--muted); }
 
   /* status */
@@ -258,13 +260,16 @@
     <section class="card gold" aria-labelledby="quickH">
       <h2 id="quickH">⭐ Quick commands</h2>
       <div class="quick">
-        <button class="wide" type="button" data-cmd="write Hi on the LED matrix and then send me 'I am done' on topic fred.">Fred's command<span class="hint">Hi on the matrix, "I am done" to topic fred</span></button>
+        <button class="wide" type="button" data-cmd="write Hi on the LED matrix and then send me 'I am done' on topic fred.">Chris's test<span class="hint">the assignment's example: Hi on the matrix, "I am done" to topic fred</span></button>
         <button type="button" data-cmd="what's your yaw?">What's your yaw?</button>
         <button type="button" data-cmd="turn to 150">Turn to 150</button>
+        <button type="button" data-cmd="turn to 90">Turn to 90<span class="hint">face forward</span></button>
         <button type="button" data-cmd="/sweep">/sweep</button>
         <button type="button" data-cmd="/look">/look</button>
         <button type="button" data-cmd="follow me">Follow me</button>
         <button type="button" data-cmd="/status">/status</button>
+        <button class="festive" type="button" data-cmd="sing">🎶 Sing</button>
+        <button class="festive wide" type="button" data-cmd="am I on the nice list?">🎁 Nice list?<span class="hint">then say or type your name</span></button>
         <button class="warn" type="button" data-cmd="guard on">Guard on</button>
         <button class="warn" type="button" data-cmd="disarm">Disarm</button>
         <button class="stop wide" type="button" data-cmd="stop">✋ Stop</button>
@@ -310,7 +315,7 @@
   const T = {
     cmd: PREFIX + "/cmd", reply: PREFIX + "/reply", status: PREFIX + "/status",
     plan: PREFIX + "/plan", alert: PREFIX + "/alert", look: PREFIX + "/look",
-    fred: "fred",                       // Fred's command replies on this topic
+    fred: "fred",                       // the assignment's example command replies on this topic
   };
   const SECURE = location.protocol === "https:";
   const BROKER = SECURE ? "wss://test.mosquitto.org:8081/mqtt" : "ws://test.mosquitto.org:8080/mqtt";

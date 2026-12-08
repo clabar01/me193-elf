@@ -59,6 +59,22 @@ Fast paths (answered at once, never sent to the LLM):
     exactly "/sweep"     -> (queued, no LLM) the sweep skill, for recording a normal sweep
     exactly "/look"      -> (queued, no LLM) the look skill: publish to look, reply with
                            the people
+    "sing", "sing me a song", "sing me a holiday song" -> (queued like /look, no LLM)
+                           the Jingle Bells chorus (fun.py, public domain) as bell
+                           tones on the JBL while "JINGLE BELLS" scrolls and the servo
+                           dances 70 <-> 110 (DANCE_MOVES jumps, then 90), then the
+                           elf voice sings "Jingle bells, jingle bells, jingle all the
+                           way!" (also published to reply). ~12 s; "stop" cuts it off.
+    "have I been nice", "am I on the nice list" -> the elf asks "What's your name?"
+                           (reply and voice); the next command within NICE_WAIT_S is the
+                           name (letters and spaces, at most 20; never the LLM). Then
+                           "SEARCHING..." scrolls during a small sweep (60, 120, 90) and
+                           the verdict is said and published: nice, unless the guard
+                           alarm went off in the last NICE_WINDOW_S ("naughty list").
+                           No name in time: "Okay, maybe next time!". "stop" and the
+                           disarm words still work while it waits (stop cancels it).
+                           These two may start with "hey elfie"; case and punctuation
+                           are ignored (fun.normalize).
     "follow me"          -> follow mode on for FOLLOW_S (again: the 60 s restart)
     "stop following"     -> follow mode off ("stop" ends it too)
                            (follow me / stop following: exact like the guard words)
@@ -178,6 +194,7 @@ from pathlib import Path
 import paho.mqtt.client as mqtt
 from arduino.app_utils import App, Bridge, Logger
 
+import fun
 import guard
 import planner
 import view as liveview
@@ -218,6 +235,12 @@ FOLLOW_SETTLE_S = 0.15      # after servo_done (sent after the jump's hold and r
 VIEW_FPS = 3                # live view frames per second (each is a YOLO frame)
 VIEW_PORT = liveview.PORT   # app.yaml publishes it
 FOLLOW_DROP_FRAMES = 4      # after a turn, frames thrown away (taken while it moved)
+DANCE_ANGLES = (70, 110)   # sing: the servo dance, back and forth
+DANCE_MOVES = 6             # jumps (3 times each way), then back to 90
+DANCE_GAP_S = 0.45          # pause after each jump, so the dance fills the melody
+NICE_WAIT_S = 30.0          # nice list: how long the elf waits for the name
+NICE_WINDOW_S = 600.0       # an alarm this recent puts you on the naughty list
+NICE_SWEEP = (60, 120, 90)  # the small "searching" sweep
 SERVO_RAW_RE = re.compile(r"^/servo_raw (\d{1,3})$")
 RECORD_RE = re.compile(r"^/record ([A-Za-z0-9_-]{1,30}) (\d{1,2})$")
 RECORD_COLS = ["t", "ax", "ay", "az", "gx", "gy", "gxy_peak", "adev_peak", "moving"]
@@ -266,6 +289,8 @@ def save_count(n):
 
 
 guardian = guard.Guard(count=load_count())      # used under `lock`
+last_alarm = [None]         # monotonic time of the last guard trigger (this run), for the nice list
+nice_wait = {"token": 0, "until": 0.0}          # waiting for a name while until > now; under `lock`
 alarm_stop = threading.Event()
 alarm_stop.set()                                # set = no alarm running
 speaker = Speaker(log=logger.warning)
@@ -351,6 +376,7 @@ def imu_motion(ax, ay, az, gx, gy, gxy_peak, adev_peak, moving):
             recording["rows"].append([round(t - recording["t0"], 3)] + [round(float(v), 4) for v in
                                      (ax, ay, az, gx, gy, gxy_peak, adev_peak)] + [int(moving)])
     if event and event[0] == "trigger":
+        last_alarm[0] = t
         save_count(count)
         start_alarm(event[1])
     elif event and event[0] == "clear":
@@ -498,9 +524,18 @@ def on_message(client, userdata, msg):
         return
     exact = " ".join(text.rstrip(".!").lower().split())    # case, spaces, trailing . or ! ignored
     try:
+        with lock:
+            waiting = nice_wait["until"] > time.monotonic()
         if text == "/status":                       # fast path, even while a plan runs
             publish_status("status")
             logger.info("answered /status")
+        elif waiting and exact != "stop" and exact not in GUARD_OFF_WORDS:
+            take_name(text)                         # the nice list's name, never the LLM
+        elif fun.is_nice_question(text):
+            ask_name()
+        elif fun.is_sing(text):
+            commands.put("/sing")                   # runs in the worker, after any plan
+            return
         elif text in ("/servo_test", "/sweep", "/look", "/snapshot") or SERVO_RAW_RE.match(text):
             commands.put(text)                      # runs in the worker, after any plan
             return
@@ -580,6 +615,8 @@ def stop():
             logger.warning(f"{fn} failed: {e}")
     servo_done.set()
     stop_follow("stop")
+    with lock:
+        nice_wait["until"] = 0.0            # no longer waiting for a name
     elf_voice.clear()                       # drop replies still waiting to be spoken
     publish_reply("stopped")
     logger.info(f"stop: plan cancelled, {dropped} queued command(s) dropped")
@@ -668,6 +705,117 @@ def sweep(epoch):
             return
         if angle != 90 and cancel_wait(SWEEP_PAUSE_S, epoch):
             return
+
+
+# ---------- holiday extras: sing and the nice list (fun.py) ----------
+
+SING_WAVS = {"melody": Path("/tmp/elf_jingle.wav"), "line": Path("/tmp/elf_jingle_line.wav")}
+
+
+def dance(epoch, done):
+    """sing: jump 70 <-> 110 DANCE_MOVES times (or until done is set), then back to 90."""
+    for i in range(DANCE_MOVES):
+        if done.is_set() or not turn(DANCE_ANGLES[i % 2], epoch):
+            break
+        if cancel_wait(DANCE_GAP_S, epoch):
+            return
+    if not cancelled(epoch):
+        turn(90, epoch)
+
+
+def sing(epoch):
+    """Jingle Bells: melody + scroll + dance together, then the sung line. Under ~15 s."""
+    t0 = time.monotonic()
+    found = speaker.find(fresh=True)
+    melody_s, line_s = fun.BEAT_S * sum(b for _, b in fun.CHORUS), None
+    if found["connected"]:
+        try:
+            melody_s = fun.write_melody_wav(SING_WAVS["melody"])     # < 1 s; always fresh
+        except OSError as e:
+            logger.warning(f"sing: no melody: {e}")
+        try:
+            line_s = elf_voice.render(fun.SING_LINE, SING_WAVS["line"])     # ~1 s, before the show starts
+        except Exception as e:
+            logger.warning(f"sing: no sung line: {e}")
+    else:
+        logger.info(f"sing: no sound ({found['error']}); scroll and dance only")
+    if cancelled(epoch):
+        return
+    try:
+        Bridge.call("scroll_text", fun.SING_MATRIX)
+    except Exception as e:
+        logger.warning(f"sing: scroll failed: {e}")
+    done = threading.Event()
+    dancer = threading.Thread(target=dance, args=(epoch, done), daemon=True, name="dance")
+    dancer.start()
+    t1 = time.monotonic()
+    if found["connected"] and SING_WAVS["melody"].exists():
+        speaker.play_file(SING_WAVS["melody"], timeout=melody_s + 5, should_stop=lambda: cancelled(epoch))
+    else:
+        cancel_wait(melody_s, epoch)
+    done.set()
+    dancer.join(timeout=10)
+    if cancelled(epoch):
+        logger.info("sing: stopped")
+        return
+    client.publish(REPLY_TOPIC, fun.SING_LINE, qos=1)       # sung below, not via publish_reply
+    if line_s:
+        speaker.play_file(SING_WAVS["line"], timeout=line_s + 5, should_stop=lambda: cancelled(epoch))
+    logger.info(f"sing: {time.monotonic() - t0:.1f} s in all ({t1 - t0:.1f} s getting ready, "
+                f"melody {melody_s:.1f} s, line {line_s or 0:.1f} s)")
+
+
+def ask_name():
+    """Nice list, step 1: ask, and wait NICE_WAIT_S for the name (on_message)."""
+    with lock:
+        nice_wait["token"] += 1
+        nice_wait["until"] = time.monotonic() + NICE_WAIT_S
+        token = nice_wait["token"]
+    publish_reply("What's your name?")
+    threading.Timer(NICE_WAIT_S, nice_timeout, args=(token,)).start()
+
+
+def nice_timeout(token):
+    with lock:
+        waiting = nice_wait["token"] == token and nice_wait["until"] > 0
+        if waiting:
+            nice_wait["until"] = 0.0
+    if waiting:
+        publish_reply("Okay, maybe next time!")
+
+
+def take_name(text):
+    """While waiting: this command is the name. Queues the check, or asks again."""
+    name = fun.parse_name(text)
+    if name is None:
+        publish_reply(f"Names are letters and spaces, up to {fun.NAME_MAX}. What's your name?")
+        return
+    with lock:
+        nice_wait["until"] = 0.0
+    commands.put(("nice", name))
+
+
+def nice_check(name, epoch):
+    """Nice list, step 2: SEARCHING... and a small sweep, then the verdict."""
+    scroll_done.clear()
+    text = "SEARCHING..."
+    try:
+        Bridge.call("scroll_text", text)
+    except Exception as e:
+        logger.warning(f"nice list: scroll failed: {e}")
+    t = time.monotonic()
+    for angle in NICE_SWEEP:
+        if not turn(angle, epoch) or cancel_wait(0.3, epoch):
+            return
+    left = (13 + 6 * len(text)) * SCROLL_STEP_S + 1.0 - (time.monotonic() - t)
+    if left > 0:
+        scroll_done.wait(left)
+    if cancelled(epoch):
+        return
+    age = None if last_alarm[0] is None else time.monotonic() - last_alarm[0]
+    verdict = fun.nice_verdict(name, age, NICE_WINDOW_S)
+    logger.info(f"nice list: {name}: last alarm {'never' if age is None else f'{age:.0f} s ago'} -> {verdict}")
+    publish_reply(verdict)
 
 
 # ---------- camera: look and follow ----------
@@ -1039,7 +1187,12 @@ def worker():
     while True:
         text = commands.get()
         try:
-            if text in ("/servo_test", "/sweep"):
+            if isinstance(text, tuple):             # ("nice", name) from take_name
+                with lock:
+                    elf["activity"] = "busy"
+                nice_check(text[1], cancel_epoch[0])
+                text = f"(nice list) {text[1]}"
+            elif text in ("/servo_test", "/sweep"):
                 with lock:
                     elf["activity"] = "busy"
                 (servo_test if text == "/servo_test" else sweep)(cancel_epoch[0])
@@ -1051,6 +1204,10 @@ def worker():
                 with lock:
                     elf["activity"] = "busy"
                 snapshot()
+            elif text == "/sing":
+                with lock:
+                    elf["activity"] = "busy"
+                sing(cancel_epoch[0])
             elif text == "/look":
                 with lock:
                     elf["activity"] = "busy"

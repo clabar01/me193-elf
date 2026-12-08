@@ -107,6 +107,23 @@ class ElfVoice:
             self.cpu_lock.release()
         return pcm, self.voice.config.sample_rate, ms
 
+    def render(self, line, path):
+        """Synthesize line (already speakable) into a WAV at path with the elf pitch;
+        returns its length in seconds. Raises if the voice isn't loaded."""
+        if self.voice is None:
+            raise RuntimeError(self.error or "voice still loading")
+        pcm, rate, ms = self.synthesize(line)
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(int(rate * PITCH))      # the elf pitch: PipeWire resamples
+            w.writeframes(pcm)
+        audio_s = len(pcm) / 2 / (rate * PITCH)
+        self.last = {"text": line, "synth_ms": round(ms), "audio_s": round(audio_s, 2),
+                     "ts": round(time.time(), 3)}
+        self.log(f"voice: {line!r}: synthesized in {ms:.0f} ms, {audio_s:.1f} s of speech")
+        return audio_s
+
     def _worker(self):
         self.load()
         while True:
@@ -116,16 +133,7 @@ class ElfVoice:
             if not self.speaker.find()["connected"]:
                 continue                    # no speaker: don't spend the CPU
             try:
-                pcm, rate, ms = self.synthesize(line)
-                with wave.open(str(self.wav), "wb") as w:
-                    w.setnchannels(1)
-                    w.setsampwidth(2)
-                    w.setframerate(int(rate * PITCH))      # the elf pitch: PipeWire resamples
-                    w.writeframes(pcm)
-                audio_s = len(pcm) / 2 / (rate * PITCH)
-                self.last = {"text": line, "synth_ms": round(ms), "audio_s": round(audio_s, 2),
-                             "ts": round(time.time(), 3)}
-                self.log(f"voice: {line!r}: synthesized in {ms:.0f} ms, {audio_s:.1f} s of speech")
+                audio_s = self.render(line, self.wav)
                 self.speaker.play_file(self.wav, timeout=audio_s + 10)
             except Exception as e:
                 self.log(f"voice: not said {line[:40]!r}: {e}")

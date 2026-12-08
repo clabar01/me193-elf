@@ -39,8 +39,8 @@ def bluetooth_outputs(dump):
 
 
 class Speaker:
-    def __init__(self, log=print, sound_dir=SOUND_DIR, runner=subprocess.run):
-        self.log, self.sound_dir, self.run = log, Path(sound_dir), runner
+    def __init__(self, log=print, sound_dir=SOUND_DIR, runner=subprocess.run, popen=subprocess.Popen):
+        self.log, self.sound_dir, self.run, self.popen = log, Path(sound_dir), runner, popen
         self.env = dict(os.environ)
         self.env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
         self.queue = queue.Queue(maxsize=1)
@@ -92,20 +92,36 @@ class Speaker:
             except (OSError, subprocess.SubprocessError) as e:
                 self.log(f"sound {name} not played: {e}")
 
-    def play_file(self, path, timeout=PLAY_TIMEOUT_S):
-        """Play a WAV now on the speaker, blocking (for the voice's own thread; the
-        alarm keeps using play()). True if it played."""
+    def play_file(self, path, timeout=PLAY_TIMEOUT_S, should_stop=None):
+        """Play a WAV now on the speaker, blocking (for the voice's own thread and
+        "sing"; the alarm keeps using play()). should_stop: a callable, polled every
+        50 ms; when it returns True, playback is cut off. True if it played to the end."""
         found = self.find()
         if not found["connected"]:
             return False
+        cmd = ["pw-play", "--target", found["node"], str(path)]
         try:
-            r = self.run(["pw-play", "--target", found["node"], str(path)], env=self.env,
-                         timeout=timeout, capture_output=True)
+            if should_stop is None:
+                r = self.run(cmd, env=self.env, timeout=timeout, capture_output=True)
+                code, err = r.returncode, r.stderr
+            else:
+                p = self.popen(cmd, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                end = time.monotonic() + timeout
+                while p.poll() is None:
+                    if should_stop() or time.monotonic() > end:
+                        p.terminate()
+                        try:
+                            p.wait(2)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                        return False
+                    time.sleep(0.05)
+                code, err = p.returncode, p.stderr.read() if p.stderr else b""
         except (OSError, subprocess.SubprocessError) as e:
             self.log(f"{Path(path).name} not played: {e}")
             return False
-        if r.returncode:
-            self.log(f"{Path(path).name} not played: {r.stderr.decode(errors='replace').strip()[:200]}")
+        if code:
+            self.log(f"{Path(path).name} not played: {(err or b'').decode(errors='replace').strip()[:200]}")
             self._found_at = -1e9
             return False
         return True

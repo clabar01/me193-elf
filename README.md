@@ -407,17 +407,46 @@ background at startup. The CPU matters: with the live view on (YOLO at 3 fps), t
 replies took about 3.5x as long (1.5-5.4 s). espeak-ng was the planned fallback if Piper
 had been too slow; it wasn't needed (and isn't installed).
 
+### Holiday extras: sing and the nice list
+
+Two exact fast paths in `board/python/fun.py` and `main.py`. They never reach the LLM,
+and neither the prompt nor the test suite changed. Case and punctuation are ignored, and
+both can start with "hey elfie".
+
+- **Sing** ("sing", "sing me a song", "sing me a holiday song"):
+  - The JBL plays the chorus of Jingle Bells as bell tones generated in code. The song is
+    public domain (Pierpont, 1857) and no audio file is shipped.
+  - At the same time, "JINGLE BELLS" scrolls on the matrix and the servo dances: 70° and
+    110°, three times each way, then back to 90.
+  - Then the elf voice sings "Jingle bells, jingle bells, jingle all the way!", and the line
+    is also published to `reply`.
+  - About 12 s in all. "stop" cuts off the sound, the dance and the scroll at once.
+- **Nice list** ("have I been nice", "am I on the nice list"):
+  1. The elf asks "What's your name?", out loud and on `reply`.
+  2. The next command within 30 s is taken as the name, never sent to the LLM.
+     "My name is …", "I'm …" and "it's …" are dropped first. A name must be letters and
+     spaces only, at most 20 characters; otherwise the elf asks again.
+  3. "SEARCHING..." scrolls during a small sweep (60°, 120°, 90°).
+  4. The elf says and publishes "Yes! <Name> is on this year's nice list!". If the guard
+     alarm went off in the last 10 minutes, it says "Uh oh... someone touched me! <Name>,
+     you're on the naughty list!" instead.
+  - With no name in 30 s, it says "Okay, maybe next time!".
+  - While it waits, "stop" and "disarm" still act as usual; "stop" also ends the wait.
+  - The 10-minute memory only covers alarms since the app last started.
+
 ### Web control panel (`web/control.html`)
 
 A single-file page for driving the elf from a browser or phone. It connects to
 test.mosquitto.org with mqtt.js (from a CDN), sends commands to `ME193/q/ceci/cmd`, and
-listens on `reply`, `status`, `plan`, `alert`, `look` (and `fred`, for Fred's command).
+listens on `reply`, `status`, `plan`, `alert`, `look` (and `fred`, the topic in the assignment's example command).
 
 - **Talk:** hold the big mic button and speak, then let go to send (or tap once, speak, and
   tap again). The recognized text is shown and then published. There's also a text box.
   If the browser has no speech recognition, the button is disabled and you type instead.
-- **Quick commands:** Fred's command, "what's your yaw?", "turn to 150", `/sweep`,
-  "guard on", disarm, `/look`, "follow me", `/status`, and stop.
+- **Quick commands:** Chris's test (the assignment's example command: "write Hi on the LED
+  matrix and then send me 'I am done' on topic fred."), "what's your yaw?", "turn to 150",
+  "turn to 90" (face forward), `/sweep`, `/look`, "follow me", `/status`, sing, "Nice list?",
+  "guard on", disarm, and stop.
 - **Shows:** replies as chat bubbles; a status panel (state, yaw, servo angle, guard,
   naughty_count, whether the LLM is warm, and how old the status is); each plan's steps,
   JSON and read/write timing; a big red banner (with a Disarm button) when guard triggers.
@@ -457,7 +486,7 @@ AirFour reads 16 tok/s and writes 10.4 tok/s with Qwen 0.5B (Llama 1B: 6.9 and 3
   Qwen's template and 809 with Llama's (745 before the camera, 692 before guard mode). It never changes and the command comes last, so
   `cache_prompt` means each command reads only its own ~11 tokens. That's well over the
   ~400 target: the servo skills needed 5 more examples, and guard mode and the camera 1 each, and a 418-token version (before
-  the servo) already scored worse and broke Fred's pattern on Llama. The extra length
+  the servo) already scored worse and broke the assignment's example command on Llama. The extra length
   costs only at warm-up. No live state goes in the prompt; `get_yaw` reads the yaw when
   the plan runs. Qwen is sensitive to the examples: reordering them moves its score by
   about 2 tests either way.
@@ -483,6 +512,7 @@ python tests/test_planner.py                  # validator, offline
 python tests/test_guard.py                    # guard logic and speaker lookup, offline
 python tests/test_vision.py                   # camera geometry (left/center/right, angles), offline
 python tests/test_voice.py                    # voice: text tidying, CPU lock, pitch, stop, offline
+python tests/test_fun.py                      # sing / nice-list phrases, names, verdict, melody, stoppable playback
 llama-server -m models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 8081 -np 1 &
 python tools/run_tests.py --label qwen2.5-0.5b --board-rates 16,10.4
 python tools/run_tests.py --label llama3.2-1b  --board-rates 6.9,3.9   # after restarting with Llama
