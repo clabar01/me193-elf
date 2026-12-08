@@ -479,12 +479,21 @@ listens on `reply`, `status`, `plan`, `alert`, `look` (and `fred`, the topic in 
       once per page load, even with a new recognizer per tap. About 1 s after a
       recognition ends (once the command has reached the broker), the panel:
       1. saves the chat, status, plans and heard text to `sessionStorage`;
-      2. closes MQTT and reloads ("getting ready…");
+      2. reloads ("getting ready…");
       3. restores everything and reconnects.
       The next tap is then a fresh first tap. In this mode the MQTT session is
-      persistent (the same client ID for the tab, `clean: false`), so replies the elf
-      sends during the reload are held by the broker and arrive afterwards. `?reload=0`
+      persistent (the same client ID for the tab, `clean: false`), so the broker holds
+      replies sent while the page is offline and delivers them afterwards. `?reload=0`
       turns the reload off.
+    - **Known gap:** test.mosquitto.org doesn't deliver messages that were on their way to
+      the page as it reloaded.
+      - Measured with a fake elf replying every 100 ms: replies sent 0.9–1.1 s after a
+        voice command were lost (2–3 of 15 per reload). A clean MQTT disconnect first
+        lost 3–4, so the page just reloads.
+      - The elf's real replies mostly miss that window: quick answers come in ~0.3 s,
+        and plans, LLM replies and the nice-list verdict at 3 s or later.
+      - A guard alert lost that way still shows: the red banner also comes on when the
+        retained status says the alarm is going.
     - A small log under the mic (tap mode, or `?debug=1`) shows every recognition event
       of every tap, with ms since the tap: `start() called`, start, audiostart,
       speechstart, result (interim/final text), error (code), end, sent, reload. It is
